@@ -269,6 +269,119 @@ def _save_workspace(owner_scope: str, state: dict[str, Any]) -> None:
         raise HTTPException(503, str(exc)) from None
 
 
+PENDING_DOCUMENT_RECOVERY_SECONDS = 15 * 60
+
+
+def _document_lists(state: dict[str, Any]) -> list[list[dict[str, Any]]]:
+    lists = [state.setdefault("global_documents", [])]
+    for chat in state.setdefault("chats", []):
+        if isinstance(chat, dict):
+            lists.append(chat.setdefault("uploaded_docs", []))
+    return lists
+
+
+def _is_publicly_ready_document(document: dict[str, Any]) -> bool:
+    # Legacy records predate ingest receipts and are considered ready. New
+    # records must be explicitly committed before the UI or retriever sees them.
+    return document.get("ingest_status") in (None, "ready")
+
+
+async def _reconcile_pending_document_ingests(
+    owner_scope: str,
+    state: dict[str, Any],
+) -> None:
+    """Remove stale/failed OpenSearch writes recorded before a workspace commit.
+
+    A process can stop after OpenSearch accepts chunks but before workspace
+    metadata becomes ready. The durable receipt remains hidden from user reads
+    and is deleted on the next request after its recovery window, or immediately
+    when a prior cleanup attempt was recorded as failed.
+    """
+    now = int(time.time())
+    changed = False
+    for documents in _document_lists(state):
+        for document in list(documents):
+            if not isinstance(document, dict):
+                continue
+            status = document.get("ingest_status")
+            if status in (None, "ready"):
+                continue
+            started_at = document.get("ingest_started_at")
+            stale = (
+                isinstance(started_at, int)
+                and not isinstance(started_at, bool)
+                and now - started_at >= PENDING_DOCUMENT_RECOVERY_SECONDS
+            )
+            if status not in {"pending", "reconcile"} and not stale:
+                continue
+
+            document_id = str(document.get("document_id") or "").strip()
+            if not document_id:
+                documents.remove(document)
+                changed = True
+                continue
+            try:
+                remaining = await delete_document(
+                    document_id,
+                    owner_scope=owner_scope,
+                )
+                if remaining:
+                    raise RuntimeError("owner-scoped document cleanup left indexed chunks")
+            except Exception as exc:
+                incident_id = log_safe_failure(
+                    LOGGER,
+                    "pending_document_reconciliation",
+                    exc,
+                )
+                raise HTTPException(
+                    503,
+                    f"Document cleanup is pending. Reference: {incident_id}",
+                ) from None
+
+            documents.remove(document)
+            changed = True
+
+    if changed:
+        _save_workspace(owner_scope, state)
+
+
+def _mark_document_for_reconciliation(
+    owner_scope: str,
+    document_id: str,
+) -> None:
+    """Persist an immediate cleanup receipt without exposing the document."""
+    try:
+        state = _load_workspace(owner_scope)
+        found = False
+        for documents in _document_lists(state):
+            for document in documents:
+                if document.get("document_id") == document_id:
+                    document["ingest_status"] = "reconcile"
+                    document["ingest_started_at"] = int(time.time())
+                    found = True
+        if found:
+            _save_workspace(owner_scope, state)
+    except Exception as exc:
+        # The original pending receipt remains persisted from before indexing.
+        # Log only safe exception metadata; the next recovery pass will retry
+        # it after the bounded stale-receipt interval.
+        log_safe_failure(LOGGER, "mark_document_reconciliation", exc)
+
+
+def _remove_document_receipt(owner_scope: str, document_id: str) -> None:
+    state = _load_workspace(owner_scope)
+    changed = False
+    for documents in _document_lists(state):
+        before = len(documents)
+        documents[:] = [
+            item for item in documents
+            if item.get("document_id") != document_id
+        ]
+        changed = changed or len(documents) != before
+    if changed:
+        _save_workspace(owner_scope, state)
+
+
 def _find_chat(state: dict[str, Any], thread_id: str) -> dict[str, Any] | None:
     if not CHAT_ID_PATTERN.fullmatch(str(thread_id or "")):
         return None
@@ -303,6 +416,7 @@ def _public_chat(chat: dict[str, Any]) -> dict[str, Any]:
     public["uploaded_docs"] = [
         _public_document(document)
         for document in chat.get("uploaded_docs", [])
+        if isinstance(document, dict) and _is_publicly_ready_document(document)
     ]
     return public
 
@@ -587,16 +701,24 @@ def list_documents(
     session=Depends(require_session),
 ):
     _, details = session
-    state = _load_workspace(details["owner_scope"])
+    owner_scope = details["owner_scope"]
+    state = _load_workspace(owner_scope)
+    await _reconcile_pending_document_ingests(owner_scope, state)
     documents = []
     if scope in {"global", "all"}:
-        documents.extend(state["global_documents"])
+        documents.extend(
+            item for item in state["global_documents"]
+            if _is_publicly_ready_document(item)
+        )
     if scope in {"chat", "all"}:
         if thread_id:
             chat = _find_chat(state, thread_id)
             if chat is None:
                 raise HTTPException(404, "Conversation not found.")
-            documents.extend(filter_documents_for_owner(chat.get("uploaded_docs", []), details["owner_scope"]))
+            documents.extend(
+                item for item in filter_documents_for_owner(chat.get("uploaded_docs", []), owner_scope)
+                if _is_publicly_ready_document(item)
+            )
         elif scope == "chat":
             raise HTTPException(422, "thread_id is required for chat-scoped documents.")
     return {"data": [_public_document(document) for document in documents]}
@@ -612,6 +734,7 @@ async def upload_document(
     _, details = session
     owner_scope = details["owner_scope"]
     state = _load_workspace(owner_scope)
+    await _reconcile_pending_document_ingests(owner_scope, state)
     target_chat = None
     if scope == "chat":
         target_chat = _find_chat(state, thread_id or "")
@@ -619,6 +742,8 @@ async def upload_document(
             raise HTTPException(404, "Conversation not found.")
 
     source_name = (file.filename or "document").replace("\\", "/").rsplit("/", 1)[-1]
+    document_id = str(uuid.uuid4())
+    pending_receipt: dict[str, Any] | None = None
     try:
         validate_declared_upload_size(getattr(file, "size", None))
         content = await file.read()
@@ -626,42 +751,83 @@ async def upload_document(
             raise ValueError("Uploaded document is empty.")
         if len(content) > 200 * 1024 * 1024:
             raise ValueError("Uploaded document exceeds the configured size limit.")
+
         target_documents = state["global_documents"] if scope == "global" else target_chat["uploaded_docs"]
         content_hash = hashlib.sha256(content).hexdigest()
         duplicate = next(
-            (item for item in target_documents if item.get("content_hash") == content_hash),
+            (
+                item for item in target_documents
+                if item.get("content_hash") == content_hash
+                and _is_publicly_ready_document(item)
+            ),
             None,
         )
         if duplicate:
             return {"document": _public_document(duplicate), "duplicate": True}
+
+        # Write an owner-scoped receipt before OpenSearch receives any chunks.
+        # If the process stops mid-ingest, subsequent reads hide this record
+        # and a later request can remove the associated document ID safely.
+        pending_receipt = {
+            "name": source_name,
+            "document_id": document_id,
+            "chunk_count": 0,
+            "content_hash": content_hash,
+            "owner_scope": owner_scope,
+            "scope": scope,
+            "ingest_status": "ingesting",
+            "ingest_started_at": int(time.time()),
+            "created_at": _utc_now(),
+        }
+        target_documents.append(pending_receipt)
+        _save_workspace(owner_scope, state)
+
         result = await ingest_document(
             content,
             source_name=source_name,
             owner_scope=owner_scope,
+            document_id=document_id,
         )
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from None
+        pending_receipt.update({
+            "chunk_count": int(result.get("chunk_count") or 0),
+            "visual_pages_processed": result.get("visual_pages_processed", 0),
+            "visual_pages_skipped": result.get("visual_pages_skipped", 0),
+            "modalities": result.get("modalities", []),
+            "ingest_status": "ready",
+        })
+        _save_workspace(owner_scope, state)
+        return {"document": _public_document(pending_receipt), "duplicate": False}
+
     except Exception as exc:
+        if pending_receipt is not None:
+            cleanup_succeeded = False
+            try:
+                remaining = await delete_document(
+                    document_id,
+                    owner_scope=owner_scope,
+                )
+                cleanup_succeeded = not remaining
+            except Exception as cleanup_exc:
+                log_safe_failure(LOGGER, "document_ingest_compensation", cleanup_exc)
+
+            if cleanup_succeeded:
+                try:
+                    _remove_document_receipt(owner_scope, document_id)
+                except Exception as save_exc:
+                    # The persisted receipt still hides the document and is
+                    # safe to retry during the next reconciliation pass.
+                    log_safe_failure(LOGGER, "document_receipt_cleanup", save_exc)
+            else:
+                _mark_document_for_reconciliation(owner_scope, document_id)
+
+        if isinstance(exc, HTTPException):
+            raise
+        if isinstance(exc, ValueError):
+            raise HTTPException(422, str(exc)) from None
         incident_id = log_safe_failure(LOGGER, "document_ingest", exc)
         raise HTTPException(502, f"Document processing failed. Reference: {incident_id}") from None
     finally:
         await file.close()
-
-    document = {
-        "name": source_name,
-        "document_id": result["document_id"],
-        "chunk_count": result["chunk_count"],
-        "content_hash": content_hash,
-        "owner_scope": owner_scope,
-        "scope": scope,
-        "visual_pages_processed": result.get("visual_pages_processed", 0),
-        "visual_pages_skipped": result.get("visual_pages_skipped", 0),
-        "modalities": result.get("modalities", []),
-        "created_at": _utc_now(),
-    }
-    target_documents.append(document)
-    _save_workspace(owner_scope, state)
-    return {"document": _public_document(document), "duplicate": False}
 
 
 @app.delete("/api/v1/documents/{document_id}")
@@ -674,6 +840,7 @@ async def remove_document(
     _, details = session
     owner_scope = details["owner_scope"]
     state = _load_workspace(owner_scope)
+    await _reconcile_pending_document_ingests(owner_scope, state)
     if scope == "global":
         target_documents = state["global_documents"]
     else:
@@ -683,20 +850,38 @@ async def remove_document(
         target_documents = chat["uploaded_docs"]
 
     document = next(
-        (item for item in filter_documents_for_owner(target_documents, owner_scope)
-         if item.get("document_id") == document_id),
+        (
+            item for item in filter_documents_for_owner(target_documents, owner_scope)
+            if item.get("document_id") == document_id
+        ),
         None,
     )
     if document is None:
         raise HTTPException(404, "Document not found.")
+
+    # Persist a hidden deleting receipt before mutating OpenSearch. If the
+    # process stops after deletion, the next list/retrieval request can finish
+    # removing the stale workspace reference without resurrecting the document.
+    document["ingest_status"] = "deleting"
+    document["ingest_started_at"] = int(time.time())
+    _save_workspace(owner_scope, state)
+
     try:
-        await delete_document(document_id, owner_scope=owner_scope)
+        remaining = await delete_document(document_id, owner_scope=owner_scope)
+        if remaining:
+            raise RuntimeError("owner-scoped document deletion left indexed chunks")
     except Exception as exc:
+        _mark_document_for_reconciliation(owner_scope, document_id)
         incident_id = log_safe_failure(LOGGER, "document_delete", exc)
         raise HTTPException(502, f"Document removal failed. Reference: {incident_id}") from None
 
-    target_documents[:] = [item for item in target_documents if item.get("document_id") != document_id]
-    _save_workspace(owner_scope, state)
+    try:
+        _remove_document_receipt(owner_scope, document_id)
+    except Exception as exc:
+        # The deleting receipt remains hidden and is retried by the next
+        # reconciliation pass. Do not report the delete as fully committed.
+        incident_id = log_safe_failure(LOGGER, "document_delete_receipt", exc)
+        raise HTTPException(503, f"Document deletion is pending reconciliation. Reference: {incident_id}") from None
     return {"deleted": True, "document_id": document_id}
 
 
