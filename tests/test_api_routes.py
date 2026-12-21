@@ -722,3 +722,105 @@ def test_session_status_reports_web_search_capability_without_exposing_credentia
     }
     assert "secret-gateway-token" not in response.text
     assert "api_key" not in response.text.lower()
+
+
+def test_failed_workspace_commit_compensates_for_newly_indexed_document(monkeypatch):
+    test_store = _test_store()
+    monkeypatch.setattr(api_main, "store", test_store)
+    owner_scope = "f" * 64
+    session_id = test_store.create_session(
+        access_token="gateway-token-for-upload",
+        owner_scope=owner_scope,
+        provider="",
+        model="",
+        expires_in=600,
+    )
+    persisted_saves = 0
+    original_save = api_main._save_workspace
+    deleted = []
+    ingested = {}
+
+    def fail_once_after_index(owner, state):
+        nonlocal persisted_saves
+        persisted_saves += 1
+        if persisted_saves == 2:
+            raise api_main.HTTPException(503, "simulated workspace commit failure")
+        original_save(owner, state)
+
+    async def fake_ingest(_content, *, source_name, owner_scope, document_id=None, **_kwargs):
+        ingested["document_id"] = document_id
+        return {"document_id": document_id, "chunk_count": 2, "modalities": ["text"]}
+
+    async def fake_delete(document_id, *, owner_scope, **_kwargs):
+        deleted.append((document_id, owner_scope))
+        return 2
+
+    monkeypatch.setattr(api_main, "_save_workspace", fail_once_after_index)
+    monkeypatch.setattr(api_main, "ingest_document", fake_ingest)
+    monkeypatch.setattr(api_main, "delete_document", fake_delete)
+
+    response = TestClient(api_main.app).post(
+        "/api/v1/documents",
+        cookies={api_main.COOKIE_NAME: session_id},
+        files={"file": ("supplier.txt", b"Northwind quotation", "text/plain")},
+        data={"scope": "global"},
+    )
+
+    assert response.status_code == 502
+    assert ingested["document_id"]
+    assert deleted == [(ingested["document_id"], owner_scope)]
+    workspace = test_store.get_workspace(owner_scope)
+    assert workspace["global_documents"] == []
+
+
+def test_document_list_reconciles_pending_index_receipts_before_exposing_documents(monkeypatch):
+    test_store = _test_store()
+    monkeypatch.setattr(api_main, "store", test_store)
+    owner_scope = "9" * 64
+    session_id = test_store.create_session(
+        access_token="gateway-token-for-recovery",
+        owner_scope=owner_scope,
+        provider="",
+        model="",
+        expires_in=600,
+    )
+    test_store.save_workspace(owner_scope, {
+        "global_documents": [
+            {
+                "name": "pending.pdf",
+                "document_id": "pending-document",
+                "content_hash": "a" * 64,
+                "owner_scope": owner_scope,
+                "scope": "global",
+                "ingest_status": "pending",
+                "chunk_count": 0,
+            },
+            {
+                "name": "ready.pdf",
+                "document_id": "ready-document",
+                "content_hash": "b" * 64,
+                "owner_scope": owner_scope,
+                "scope": "global",
+                "ingest_status": "ready",
+                "chunk_count": 3,
+            },
+        ],
+        "chats": [],
+    })
+    deleted = []
+
+    async def fake_delete(document_id, *, owner_scope, **_kwargs):
+        deleted.append((document_id, owner_scope))
+        return 0
+
+    monkeypatch.setattr(api_main, "delete_document", fake_delete)
+    response = TestClient(api_main.app).get(
+        "/api/v1/documents?scope=global",
+        cookies={api_main.COOKIE_NAME: session_id},
+    )
+
+    assert response.status_code == 200
+    assert [item["document_id"] for item in response.json()["data"]] == ["ready-document"]
+    assert deleted == [("pending-document", owner_scope)]
+    workspace = test_store.get_workspace(owner_scope)
+    assert [item["document_id"] for item in workspace["global_documents"]] == ["ready-document"]
