@@ -480,10 +480,10 @@ def test_chat_scoped_upload_is_indexed_only_for_the_target_conversation(monkeypa
     )
     calls = []
 
-    async def fake_ingest(content, *, source_name, owner_scope):
-        calls.append((content, source_name, owner_scope))
+    async def fake_ingest(content, *, source_name, owner_scope, document_id=None):
+        calls.append((content, source_name, owner_scope, document_id))
         return {
-            "document_id": "private-document-1",
+            "document_id": document_id or "private-document-1",
             "chunk_count": 3,
             "modalities": ["text"],
             "visual_pages_processed": 0,
@@ -504,7 +504,9 @@ def test_chat_scoped_upload_is_indexed_only_for_the_target_conversation(monkeypa
     )
     assert uploaded.status_code == 201
     assert uploaded.json()["document"]["scope"] == "chat"
-    assert calls == [(b"private conversation evidence", "thread-private.txt", owner_scope)]
+    assert len(calls) == 1
+    assert calls[0][:3] == (b"private conversation evidence", "thread-private.txt", owner_scope)
+    assert calls[0][3] == uploaded.json()["document"]["document_id"]
 
     global_library = client.get("/api/v1/documents?scope=global", cookies=cookies)
     thread_a_library = client.get(
