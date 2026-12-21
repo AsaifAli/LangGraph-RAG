@@ -695,7 +695,7 @@ async def delete_chat(thread_id: str, session=Depends(require_session)):
 
 
 @app.get("/api/v1/documents")
-def list_documents(
+async def list_documents(
     scope: Literal["global", "chat", "all"] = "all",
     thread_id: str | None = None,
     session=Depends(require_session),
