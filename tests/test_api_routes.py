@@ -234,6 +234,20 @@ def test_api_readiness_keeps_render_legacy_probe_compatible_without_restoring_st
 
 
 def test_research_sse_stream_forwards_only_safe_task_lifecycle_events(monkeypatch):
+    from shared import evaluation_harness
+    from shared import ragas_evaluation
+
+    recorded_events = []
+    monkeypatch.setattr(
+        evaluation_harness,
+        "record_event",
+        lambda **event: recorded_events.append(event) or True,
+    )
+    monkeypatch.setattr(
+        ragas_evaluation,
+        "schedule_ragas_evaluation",
+        lambda **_kwargs: None,
+    )
     test_store = _test_store()
     monkeypatch.setattr(api_main, "store", test_store)
     monkeypatch.setattr(api_main.owner_rate_limiter, "enforce", lambda *args, **kwargs: None)
@@ -296,10 +310,16 @@ def test_research_sse_stream_forwards_only_safe_task_lifecycle_events(monkeypatc
     response = client.post(
         f"/api/v1/chats/{thread_id}/messages",
         json={"message": "Summarize the indexed policy."},
+        headers={"X-Request-ID": "evidenceflow-trace-123"},
         cookies={api_main.COOKIE_NAME: session_id},
     )
 
     assert response.status_code == 200
+    assert {event["event_type"] for event in recorded_events} == {
+        "run.completed",
+        "evaluation.completed",
+    }
+    assert all(event["request_id"] == "evidenceflow-trace-123" for event in recorded_events)
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.text.count("event: task") == 2
     assert '"label":"Search knowledge base"' in response.text
