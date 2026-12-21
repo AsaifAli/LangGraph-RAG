@@ -124,18 +124,17 @@ def verify_reference(ref: dict, registry: dict, *, min_excerpt_chars: int = 24) 
     reg_did = _reg_doc(registry, eid)
     if not reg_did:
         return VerifiedRef(did, eid, content, GroundingStatus.UNVERIFIED, ReasonCode.ID_NOT_RETRIEVED, score)
-    # IDENTITY: a valid evidence_id paired with the WRONG document is a mis-attribution, not support
-    # (post-review F-02). The document must equal the id's registry document.
-    if did and str(reg_did) != did:
+    # Source identity alone does not establish that the cited excerpt is supported.
+    # Require the exact document and a positive match against this evidence chunk.
+    if not did or str(reg_did) != did:
         return VerifiedRef(did, eid, content, GroundingStatus.UNVERIFIED, ReasonCode.DOCUMENT_MISMATCH, score)
-    # INTEGRITY (CIT-04): the cited excerpt should come from THIS evidence id's chunk. A substring hit
-    # proves support -> VERIFIED. A miss is usually a PII-representation artifact (the ref content is
-    # registry-sourced then restored/truncated, reg_content is raw surrogate), so the citation is KEPT
-    # — but only as PARTIAL/EXCERPT_UNCONFIRMED, NEVER VERIFIED: identity is proven, SUPPORT is not
-    # (post-review F-02: an unconfirmable excerpt must not be labeled verified).
+
+    # Keep min_excerpt_chars for API compatibility, but never let short or empty
+    # text bypass comparison. Exact short excerpts may pass; fabricated ones may not.
     reg_content = _reg_content(registry, eid)
     ne = _norm(content)
-    if reg_content is not None and len(ne) >= min_excerpt_chars and ne not in _norm(reg_content):
+    normalized_source = _norm(reg_content) if isinstance(reg_content, str) else ""
+    if not ne or not normalized_source or ne not in normalized_source:
         return VerifiedRef(did, eid, content, GroundingStatus.PARTIAL, ReasonCode.EXCERPT_UNCONFIRMED, score)
     return VerifiedRef(did, eid, content, GroundingStatus.VERIFIED, ReasonCode.OK, score)
 

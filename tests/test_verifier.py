@@ -74,15 +74,40 @@ class TestVerifyReference:
         assert v.status == GroundingStatus.UNVERIFIED
         assert v.reason == ReasonCode.NO_EVIDENCE_ID
 
-    def test_short_excerpt_below_min_chars_skips_content_check(self):
-        # Below min_excerpt_chars, the excerpt-match guard doesn't fire at
-        # all -> falls through to VERIFIED as long as id/document line up.
+    def test_empty_excerpt_is_not_verified_even_when_source_identity_matches(self):
         v = verify_reference(
-            {"evidence_id": "ev-a", "document_id": "doc1", "content": "short"},
+            {"evidence_id": "ev-a", "document_id": "doc1", "content": ""},
+            REGISTRY,
+            min_excerpt_chars=24,
+        )
+        assert v.status == GroundingStatus.PARTIAL
+        assert v.reason == ReasonCode.EXCERPT_UNCONFIRMED
+
+    def test_fabricated_short_excerpt_is_not_verified(self):
+        v = verify_reference(
+            {"evidence_id": "ev-a", "document_id": "doc1", "content": "fabricated"},
+            REGISTRY,
+            min_excerpt_chars=24,
+        )
+        assert v.status == GroundingStatus.PARTIAL
+        assert v.reason == ReasonCode.EXCERPT_UNCONFIRMED
+
+    def test_exact_short_excerpt_is_verified_by_positive_source_match(self):
+        v = verify_reference(
+            {"evidence_id": "ev-a", "document_id": "doc1", "content": "CAD 1,000,000"},
             REGISTRY,
             min_excerpt_chars=24,
         )
         assert v.status == GroundingStatus.VERIFIED
+        assert v.reason == ReasonCode.OK
+
+    def test_missing_document_identity_is_not_verified(self):
+        v = verify_reference(
+            {"evidence_id": "ev-a", "content": "the cyber sublimit is CAD 1,000,000 per claim"},
+            REGISTRY,
+        )
+        assert v.status == GroundingStatus.UNVERIFIED
+        assert v.reason == ReasonCode.DOCUMENT_MISMATCH
 
 
 class TestFinalize:
@@ -109,6 +134,17 @@ class TestFinalize:
     def test_verified_mode_all_good_is_fully_verified(self):
         result = finalize([self.GOOD], [], REGISTRY, mode="verified")
         assert result.grounding_status == GroundingStatus.VERIFIED
+
+    def test_verified_mode_does_not_promote_empty_or_fabricated_short_excerpts(self):
+        empty = {"evidence_id": "ev-a", "document_id": "doc1", "content": ""}
+        fabricated = {"evidence_id": "ev-a", "document_id": "doc1", "content": "fabricated"}
+        result = finalize([empty, fabricated], [], REGISTRY, mode="verified")
+        assert result.grounding_status == GroundingStatus.PARTIAL
+        assert len(result.references) == 2
+        assert all(
+            ref["verification_status"] == GroundingStatus.PARTIAL
+            for ref in result.references
+        )
 
     def test_verified_mode_all_bad_is_unverified_with_empty_references(self):
         result = finalize([self.BAD], [self.HEURISTIC], REGISTRY, mode="verified")
