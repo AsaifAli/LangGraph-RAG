@@ -621,9 +621,11 @@ def revoke_session(request: Request):
 
 
 @app.get("/api/v1/chats")
-def list_chats(session=Depends(require_session)):
+async def list_chats(session=Depends(require_session)):
     _, details = session
-    state = _load_workspace(details["owner_scope"])
+    owner_scope = details["owner_scope"]
+    state = _load_workspace(owner_scope)
+    await _reconcile_pending_document_ingests(owner_scope, state)
     chats = [
         {
             "thread_id": chat["thread_id"],
@@ -658,9 +660,11 @@ def create_chat(session=Depends(require_session)):
 
 
 @app.get("/api/v1/chats/{thread_id}")
-def get_chat(thread_id: str, session=Depends(require_session)):
+async def get_chat(thread_id: str, session=Depends(require_session)):
     _, details = session
-    state = _load_workspace(details["owner_scope"])
+    owner_scope = details["owner_scope"]
+    state = _load_workspace(owner_scope)
+    await _reconcile_pending_document_ingests(owner_scope, state)
     chat = _find_chat(state, thread_id)
     if chat is None:
         raise HTTPException(404, "Conversation not found.")
@@ -672,14 +676,26 @@ async def delete_chat(thread_id: str, session=Depends(require_session)):
     session_id, details = session
     owner_scope = details["owner_scope"]
     state = _load_workspace(owner_scope)
+    await _reconcile_pending_document_ingests(owner_scope, state)
     chat = _find_chat(state, thread_id)
     if chat is None:
         raise HTTPException(404, "Conversation not found.")
 
     attached = filter_documents_for_owner(chat.get("uploaded_docs", []), owner_scope)
+    # Hide every attached document before touching OpenSearch. A failed or
+    # interrupted cleanup remains a durable receipt that the next owner
+    # request can reconcile; retrieval cannot continue seeing those IDs.
+    for document in attached:
+        document["ingest_status"] = "reconcile"
+        document["ingest_started_at"] = int(time.time())
+    if attached:
+        _save_workspace(owner_scope, state)
+
     try:
         for document in attached:
-            await delete_document(document["document_id"], owner_scope=owner_scope)
+            remaining = await delete_document(document["document_id"], owner_scope=owner_scope)
+            if remaining:
+                raise RuntimeError("owner-scoped chat document deletion left indexed chunks")
         if checkpointer is not None:
             await checkpointer.adelete_thread(thread_id)
     except Exception as exc:
@@ -936,6 +952,7 @@ async def stream_chat_message(
     session_id, details = session
     owner_scope = details["owner_scope"]
     state = _load_workspace(owner_scope)
+    await _reconcile_pending_document_ingests(owner_scope, state)
     chat = _find_chat(state, thread_id)
     if chat is None:
         raise HTTPException(404, "Conversation not found.")
@@ -981,8 +998,19 @@ async def stream_chat_message(
             live_chat["updated_at"] = _utc_now()
             _save_workspace(owner_scope, live_state)
 
-            global_docs = filter_documents_for_owner(live_state["global_documents"], owner_scope)
-            chat_docs = filter_documents_for_owner(live_chat.get("uploaded_docs", []), owner_scope)
+            await _reconcile_pending_document_ingests(owner_scope, live_state)
+            live_chat = _find_chat(live_state, thread_id)
+            if live_chat is None:
+                yield _json_for_sse("error", {"message": "Conversation not found."})
+                return
+            global_docs = [
+                item for item in filter_documents_for_owner(live_state["global_documents"], owner_scope)
+                if _is_publicly_ready_document(item)
+            ]
+            chat_docs = [
+                item for item in filter_documents_for_owner(live_chat.get("uploaded_docs", []), owner_scope)
+                if _is_publicly_ready_document(item)
+            ]
             documents = global_docs + chat_docs
             scope_snapshot = {
                 "ids": [item["document_id"] for item in documents],
