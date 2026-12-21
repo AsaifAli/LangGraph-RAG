@@ -766,7 +766,7 @@ def test_failed_workspace_commit_compensates_for_newly_indexed_document(monkeypa
         data={"scope": "global"},
     )
 
-    assert response.status_code == 502
+    assert response.status_code == 503
     assert ingested["document_id"]
     assert deleted == [(ingested["document_id"], owner_scope)]
     workspace = test_store.get_workspace(owner_scope)
