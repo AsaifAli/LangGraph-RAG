@@ -70,6 +70,21 @@ Code-level remediations included in this run:
 
 These are source and CI results, not a live OpenSearch acceptance result.
 
+## Integration remediation — 22 December 2026
+
+Current main code commit: 8396f0f2ca7ed145add7273ca40a5d2373786c03.
+CI: [run 50887656482](https://github.com/AsaifAli/LangGraph-RAG/actions/runs/50887656482) — **passed**.
+
+Additional code-level controls added after the earlier 223-test remediation snapshot:
+
+- The API persists an owner-scoped "ingesting" receipt with a stable document ID before indexing. Only "ready" documents are returned to the workspace or included in retrieval scope.
+- Failed or interrupted uploads retain a hidden reconciliation receipt. The next owner request removes stale OpenSearch chunks with the same tenant/owner/document filter; an incomplete delete remains a retryable failure.
+- Document deletion first persists a hidden receipt, then performs owner-scoped OpenSearch deletion. A failed metadata commit does not silently restore the document to retrieval.
+- Each protected EvidenceFlow API request revalidates the encrypted child Gateway bearer against Gateway status, including active/expiry, project audience and the exact local owner scope. A locally valid cookie no longer overrides upstream revocation.
+- Studio request correlation is propagated into run/evaluation telemetry; failed and timed-out turns emit bounded content-free failure events.
+
+These are source and CI results. They do not prove live OpenSearch compensation, multi-replica workspace write serialization, or production browser acceptance. The current receipts close the process-crash visibility/cleanup gap in the single service instance, but cross-instance concurrent JSON-workspace writes still need a dedicated shared-store concurrency proof.
+
 ## Remaining production and external gates
 
 1. Run synthetic PDF, workbook and image ingestion against the deployed OpenSearch service, then verify exact citations and insufficient-evidence abstention through the authenticated Studio route.
