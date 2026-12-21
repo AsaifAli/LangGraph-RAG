@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from app import api_main, gateway_handoff
@@ -26,6 +27,18 @@ def _test_store():
     return EvidenceFlowStore(
         kv=MemoryKV(),
         encryption_secret="api-route-integration-secret",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _stub_gateway_status_for_local_api_route_tests(monkeypatch):
+    # The gateway client itself is tested with controlled HTTP responses in
+    # test_gateway_handoff.py. These route tests isolate the local app-cookie
+    # and workspace behavior from an external network call.
+    monkeypatch.setattr(
+        api_main,
+        "verify_gateway_session",
+        lambda access_token, expected_owner_scope, gateway_url=None: True,
     )
 
 
@@ -824,3 +837,31 @@ def test_document_list_reconciles_pending_index_receipts_before_exposing_documen
     assert deleted == [("pending-document", owner_scope)]
     workspace = test_store.get_workspace(owner_scope)
     assert [item["document_id"] for item in workspace["global_documents"]] == ["ready-document"]
+
+
+
+def test_revoked_gateway_child_session_invalidates_local_evidenceflow_cookie(monkeypatch):
+    test_store = _test_store()
+    monkeypatch.setattr(api_main, "store", test_store)
+    session_id = test_store.create_session(
+        access_token="gateway-token-revoked",
+        owner_scope="a" * 64,
+        provider="openai",
+        model="test-model",
+        expires_in=600,
+    )
+
+    def reject_revoked(_token, *, expected_owner_scope, gateway_url=None):
+        raise gateway_handoff.GatewayHandoffError(
+            "The EvidenceFlow Gateway session is invalid, expired, or revoked.",
+            status_code=401,
+        )
+
+    monkeypatch.setattr(api_main, "verify_gateway_session", reject_revoked)
+    response = TestClient(api_main.app).get(
+        "/api/v1/session",
+        cookies={api_main.COOKIE_NAME: session_id},
+    )
+
+    assert response.status_code == 401
+    assert "revoked" in response.json()["detail"]
