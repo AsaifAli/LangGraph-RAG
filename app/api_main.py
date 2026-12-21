@@ -955,9 +955,21 @@ async def _get_or_build_agent(
 async def stream_chat_message(
     thread_id: str,
     payload: MessageRequest,
+    request: Request,
     session=Depends(require_session),
 ):
     session_id, details = session
+    incoming_request_id = (
+        request.headers.get("x-request-id")
+        or request.headers.get("x-correlation-id")
+        or ""
+    ).strip()
+    request_id = (
+        incoming_request_id
+        if 8 <= len(incoming_request_id) <= 100
+        and re.fullmatch(r"[A-Za-z0-9._-]+", incoming_request_id)
+        else None
+    )
     owner_scope = details["owner_scope"]
     state = _load_workspace(owner_scope)
     await _reconcile_pending_document_ingests(owner_scope, state)
@@ -1077,6 +1089,7 @@ async def stream_chat_message(
                         workflow="rag_query",
                         duration_ms=duration_ms,
                         model=model_label,
+                        request_id=request_id,
                         metrics={
                             "retrieved_chunks": len(outcome.get("chunks") or []),
                             "graph_expanded_chunks": _graph_expanded_chunk_count(
@@ -1101,6 +1114,7 @@ async def stream_chat_message(
                             dataset_version=os.getenv("EVALUATION_DATASET_VERSION") or None,
                             prompt_version=os.getenv("EVALUATION_PROMPT_VERSION") or None,
                             config_version=os.getenv("EVALUATION_CONFIG_VERSION") or None,
+                            request_id=request_id,
                             metrics=runtime_metrics,
                         )
 
@@ -1137,6 +1151,23 @@ async def stream_chat_message(
                     )
                 yield _json_for_sse("final", {"message": assistant_message, "outcome": outcome})
             except asyncio.TimeoutError:
+                try:
+                    from shared.evaluation_harness import record_event
+
+                    record_event(
+                        event_type="run.failed",
+                        status="failed",
+                        workflow="rag_query",
+                        duration_ms=(time.perf_counter() - started) * 1000,
+                        model=details.get("model") or None,
+                        request_id=request_id,
+                        metrics={"failure_timeout": True},
+                    )
+                except Exception as telemetry_exc:
+                    LOGGER.debug(
+                        "failure_telemetry_skipped error_type=%s",
+                        type(telemetry_exc).__name__,
+                    )
                 message_text = f"Research exceeded the {DEFAULT_TURN_TIMEOUT_SECONDS}-second time limit. Please retry."
                 assistant_message = {
                     "id": uuid.uuid4().hex,
@@ -1152,6 +1183,23 @@ async def stream_chat_message(
                 yield _json_for_sse("error", {"message": message_text})
             except Exception as exc:
                 incident_id = log_safe_failure(LOGGER, "langgraph_turn", exc)
+                try:
+                    from shared.evaluation_harness import record_event
+
+                    record_event(
+                        event_type="run.failed",
+                        status="failed",
+                        workflow="rag_query",
+                        duration_ms=(time.perf_counter() - started) * 1000,
+                        model=details.get("model") or None,
+                        request_id=request_id,
+                        metrics={"failure_unexpected": True},
+                    )
+                except Exception as telemetry_exc:
+                    LOGGER.debug(
+                        "failure_telemetry_skipped error_type=%s",
+                        type(telemetry_exc).__name__,
+                    )
                 message_text = f"Research failed. Please retry. Reference: {incident_id}"
                 assistant_message = {
                     "id": uuid.uuid4().hex,
