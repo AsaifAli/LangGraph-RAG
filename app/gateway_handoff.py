@@ -4,7 +4,9 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
+import time
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
@@ -37,7 +39,11 @@ PROJECT_PATTERN = re.compile(r"^[a-z0-9-]{1,80}$")
 
 
 class GatewayHandoffError(RuntimeError):
-    """Safe-to-display error for a portfolio session exchange."""
+    """Safe-to-display error for a portfolio session exchange or validation."""
+
+    def __init__(self, message: str, *, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -162,7 +168,7 @@ def _validate_gateway_destination(base_url: str) -> None:
 
 
 def _session_endpoint(base_url: str, action: str) -> str:
-    if action not in {"exchange", "revoke"}:
+    if action not in {"exchange", "status", "revoke"}:
         raise GatewayHandoffError("The portfolio session gateway action is invalid.")
     try:
         parsed = urlsplit(base_url.strip())
@@ -235,6 +241,126 @@ def _validated_workspace_identity_headers(
         WORKSPACE_IDENTITY_HEADERS[1]: timestamp,
         WORKSPACE_IDENTITY_HEADERS[2]: signature.lower(),
     }
+
+
+def verify_gateway_session(
+    access_token: str,
+    *,
+    expected_owner_scope: str,
+    gateway_url: str | None = None,
+) -> bool:
+    """Revalidate the delegated child session against the authoritative Gateway.
+
+    The browser cookie only identifies the encrypted local session record. The
+    Gateway remains authoritative for expiry, revocation, project audience and
+    workspace ownership, so every protected API request must confirm those
+    claims rather than trusting the local cookie's remaining TTL.
+    """
+    token = str(access_token or "").strip()
+    if (
+        not token
+        or len(token) > 8192
+        or "\n" in token
+        or "\r" in token
+        or not re.fullmatch(r"[A-Za-z0-9._~-]{16,8192}", token)
+    ):
+        raise GatewayHandoffError(
+            "The stored Gateway session token is invalid.",
+            status_code=401,
+        )
+    if not isinstance(expected_owner_scope, str) or not OWNER_SCOPE_PATTERN.fullmatch(expected_owner_scope):
+        raise GatewayHandoffError(
+            "The local EvidenceFlow workspace scope is invalid.",
+            status_code=503,
+        )
+
+    base_url = gateway_url.strip() if gateway_url else _configured_gateway_url()
+    if not base_url:
+        raise GatewayHandoffError(
+            "Gateway session verification is not configured on this app.",
+            status_code=503,
+        )
+
+    _validate_gateway_destination(base_url)
+    endpoint = _session_endpoint(base_url, "status")
+    request = Request(
+        endpoint,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+        },
+        method="GET",
+    )
+    opener = build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(request, timeout=EXCHANGE_TIMEOUT_SECONDS) as response:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise GatewayHandoffError(
+                "The EvidenceFlow Gateway session is invalid, expired, or revoked.",
+                status_code=401,
+            ) from None
+        raise GatewayHandoffError(
+            "The Gateway could not verify the EvidenceFlow session.",
+            status_code=503,
+        ) from None
+    except (URLError, TimeoutError, OSError):
+        raise GatewayHandoffError(
+            "Gateway session verification is temporarily unavailable.",
+            status_code=503,
+        ) from None
+
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise GatewayHandoffError(
+            "The Gateway returned an invalid session status response.",
+            status_code=503,
+        )
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise GatewayHandoffError(
+            "The Gateway returned an invalid session status response.",
+            status_code=503,
+        ) from None
+
+    try:
+        active = isinstance(payload, dict) and payload.get("active") is True
+        correct_project = (
+            payload.get("project") == PROJECT_SLUG
+            and payload.get("session_project") == "portfolio"
+        )
+        owner_scope = payload.get("owner_scope")
+        expires_at = payload.get("expires_at")
+        valid_expiry = (
+            isinstance(expires_at, int)
+            and not isinstance(expires_at, bool)
+            and expires_at > int(time.time())
+        )
+    except AttributeError:
+        active = False
+        correct_project = False
+        owner_scope = None
+        valid_expiry = False
+
+    if not active or not valid_expiry:
+        raise GatewayHandoffError(
+            "The EvidenceFlow Gateway session is invalid, expired, or revoked.",
+            status_code=401,
+        )
+    if (
+        not correct_project
+        or not isinstance(owner_scope, str)
+        or not OWNER_SCOPE_PATTERN.fullmatch(owner_scope)
+        or not secrets.compare_digest(owner_scope, expected_owner_scope)
+    ):
+        raise GatewayHandoffError(
+            "The Gateway session is not authorized for this EvidenceFlow workspace.",
+            status_code=403,
+        )
+    return True
 
 
 def revoke_gateway_session(
