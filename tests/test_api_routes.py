@@ -753,7 +753,7 @@ def test_failed_workspace_commit_compensates_for_newly_indexed_document(monkeypa
 
     async def fake_delete(document_id, *, owner_scope, **_kwargs):
         deleted.append((document_id, owner_scope))
-        return 2
+        return 0
 
     monkeypatch.setattr(api_main, "_save_workspace", fail_once_after_index)
     monkeypatch.setattr(api_main, "ingest_document", fake_ingest)
