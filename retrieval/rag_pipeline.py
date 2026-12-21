@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -38,6 +39,8 @@ import httpx
 from typing import Any
 
 from retrieval.graph_rag import extract_entity_terms
+
+LOGGER = logging.getLogger(__name__)
 
 _POC_DIR = Path(__file__).resolve().parent.parent
 
@@ -759,9 +762,28 @@ async def ingest_document(
             if item.get("index", {}).get("error")
         ]
 
+        # Bulk writes are not transactional. A partial failure can leave some
+        # chunks indexed even though the document was never registered in the
+        # workspace. Remove every chunk for this document under the same
+        # tenant/owner boundary before returning an ingestion failure.
+        try:
+            await delete_document(
+                document_id,
+                tenant_schema=tenant_schema,
+                platform_tenant_id=platform_tenant_id,
+                owner_scope=owner_scope,
+            )
+        except Exception:
+            # Preserve the original ingestion error; never log uploaded text or
+            # raw OpenSearch error bodies during compensating cleanup.
+            LOGGER.exception(
+                "partial_document_ingest_cleanup_failed document_id=%s",
+                document_id,
+            )
+
         raise RuntimeError(
-            f"OpenSearch ingestion failed for "
-            f"{len(failures)} chunks: {failures[:2]}"
+            f"OpenSearch ingestion failed for {len(failures)} chunks; "
+            "partial document cleanup was attempted."
         )
 
     return {
