@@ -417,3 +417,100 @@ def test_exchange_rejects_timestamp_shape_gateway_will_not_accept(monkeypatch):
                 "X-Studio-Workspace-Signature": "b" * 64,
             },
         )
+
+
+def test_gateway_session_status_checks_active_project_audience_and_owner(monkeypatch):
+    class StatusOpener:
+        def __init__(self):
+            self.request = None
+
+        def open(self, request, timeout):
+            self.request = request
+            assert request.full_url == "https://portfolio-llm-gateway.onrender.com/v1/demo/session/status"
+            assert request.get_method() == "GET"
+            assert request.get_header("Authorization") == "Bearer child-gateway-token"
+            assert request.get_header("Cache-control") == "no-store"
+            return FakeResponse({
+                "active": True,
+                "project": "evidenceflow",
+                "session_project": "portfolio",
+                "owner_scope": "a" * 64,
+                "expires_at": int(__import__("time").time()) + 300,
+            })
+
+    opener = StatusOpener()
+    monkeypatch.setattr(gateway_handoff, "build_opener", lambda *args: opener)
+
+    assert gateway_handoff.verify_gateway_session(
+        "child-gateway-token",
+        expected_owner_scope="a" * 64,
+        gateway_url="https://portfolio-llm-gateway.onrender.com",
+    ) is True
+
+
+@pytest.mark.parametrize("payload", [
+    {
+        "active": False,
+        "project": "evidenceflow",
+        "session_project": "portfolio",
+        "owner_scope": "a" * 64,
+        "expires_at": 2_000_000_000,
+    },
+    {
+        "active": True,
+        "project": "quotesense",
+        "session_project": "portfolio",
+        "owner_scope": "a" * 64,
+        "expires_at": 2_000_000_000,
+    },
+    {
+        "active": True,
+        "project": "evidenceflow",
+        "session_project": "quotesense",
+        "owner_scope": "a" * 64,
+        "expires_at": 2_000_000_000,
+    },
+    {
+        "active": True,
+        "project": "evidenceflow",
+        "session_project": "portfolio",
+        "owner_scope": "b" * 64,
+        "expires_at": 2_000_000_000,
+    },
+    {
+        "active": True,
+        "project": "evidenceflow",
+        "session_project": "portfolio",
+        "owner_scope": "a" * 64,
+        "expires_at": 1,
+    },
+])
+def test_gateway_session_status_rejects_inactive_wrong_scope_and_expired_sessions(monkeypatch, payload):
+    class StatusOpener:
+        def open(self, request, timeout):
+            return FakeResponse(payload)
+
+    monkeypatch.setattr(gateway_handoff, "build_opener", lambda *args: StatusOpener())
+    with pytest.raises(GatewayHandoffError):
+        gateway_handoff.verify_gateway_session(
+            "child-gateway-token",
+            expected_owner_scope="a" * 64,
+            gateway_url="https://portfolio-llm-gateway.onrender.com",
+        )
+
+
+def test_gateway_session_status_rejects_gateway_401_as_revoked(monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    class StatusOpener:
+        def open(self, request, timeout):
+            raise HTTPError(request.full_url, 401, "revoked", {}, BytesIO(b"{}"))
+
+    monkeypatch.setattr(gateway_handoff, "build_opener", lambda *args: StatusOpener())
+    with pytest.raises(GatewayHandoffError, match="invalid, expired, or revoked"):
+        gateway_handoff.verify_gateway_session(
+            "child-gateway-token",
+            expected_owner_scope="a" * 64,
+            gateway_url="https://portfolio-llm-gateway.onrender.com",
+        )
