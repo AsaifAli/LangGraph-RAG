@@ -37,6 +37,7 @@ from app.gateway_handoff import (
     GatewayHandoffError,
     exchange_handoff_code,
     revoke_gateway_session,
+    verify_gateway_session,
 )
 from app.api_store import EvidenceFlowStore, SessionStoreUnavailable
 from retrieval.rag_pipeline import (
@@ -429,6 +430,13 @@ def _session_from_request(request: Request) -> tuple[str, dict[str, Any]]:
         raise HTTPException(503, str(exc)) from None
     if session is None:
         raise HTTPException(401, "Your EvidenceFlow session is missing or expired. Launch it again from the portfolio.")
+    try:
+        verify_gateway_session(
+            session["access_token"],
+            expected_owner_scope=session["owner_scope"],
+        )
+    except GatewayHandoffError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
     return session_id, session
 
 
