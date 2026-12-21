@@ -78,7 +78,7 @@ async def test_partial_bulk_ingest_compensates_by_deleting_same_owner_document(m
 
 
 @pytest.mark.asyncio
-async def test_partial_bulk_cleanup_failure_does_not_hide_primary_ingest_failure(monkeypatch):
+async def test_partial_bulk_cleanup_failure_does_not_hide_primary_ingest_failure(monkeypatch, caplog):
     client = FakeOpenSearch({
         "errors": True,
         "items": [
@@ -101,3 +101,5 @@ async def test_partial_bulk_cleanup_failure_does_not_hide_primary_ingest_failure
         )
 
     assert "sensitive backend detail" not in str(error.value)
+    assert "sensitive backend detail" not in caplog.text
+    assert "RuntimeError" in caplog.text

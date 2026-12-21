@@ -773,12 +773,13 @@ async def ingest_document(
                 platform_tenant_id=platform_tenant_id,
                 owner_scope=owner_scope,
             )
-        except Exception:
-            # Preserve the original ingestion error; never log uploaded text or
-            # raw OpenSearch error bodies during compensating cleanup.
-            LOGGER.exception(
-                "partial_document_ingest_cleanup_failed document_id=%s",
+        except Exception as cleanup_error:
+            # Preserve the original ingestion error; never log uploaded text,
+            # raw OpenSearch error bodies or backend exception messages.
+            LOGGER.error(
+                "partial_document_ingest_cleanup_failed document_id=%s exception_type=%s",
                 document_id,
+                type(cleanup_error).__name__,
             )
 
         raise RuntimeError(
