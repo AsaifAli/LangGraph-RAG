@@ -52,7 +52,10 @@ Use synthetic material for validation. Check that a spreadsheet's sheet names, h
 
 ## Coordinated remediation verification — 22 December 2026
 
-Latest implementation commit: `16e1c5ac90265e9d1d6fc59f033b143449864573`.
+Latest verified code commit: `a341eceb376b1077cafc6195f649edec2d84b393`.
+
+Latest implementation commit: `a341eceb376b1077cafc6195f649edec2d84b393` (sanitized cleanup-failure logging).
+CI result for that commit: **223 passed**, 19 warnings; Python compile check passed. See [CI run 50878321068](https://github.com/AsaifAli/LangGraph-RAG/actions/runs/50878321068).
 
 Latest inspected GitHub Actions run: [CI run 50877569318](https://github.com/AsaifAli/LangGraph-RAG/actions/runs/50877569318), successful.
 
