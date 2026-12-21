@@ -50,6 +50,32 @@ Use synthetic material for validation. Check that a spreadsheet's sheet names, h
 6. Test insufficient evidence and confirm the API abstains rather than inventing support.
 7. Revoke the EvidenceFlow session and verify the per-client session is no longer active.
 
+## Coordinated remediation verification — 22 December 2026
+
+Latest implementation commit: `16e1c5ac90265e9d1d6fc59f033b143449864573`.
+
+Latest inspected GitHub Actions run: [CI run 50877569318](https://github.com/AsaifAli/LangGraph-RAG/actions/runs/50877569318), successful.
+
+- Python compile check: passed.
+- Backend tests: **223 passed**, 19 warnings.
+
+Code-level remediations included in this run:
+
+- Citation `VERIFIED` now requires a non-empty positive normalized excerpt match against the exact registered evidence chunk and matching document identity. A valid evidence ID with an empty or fabricated short excerpt is no longer enough.
+- An exact short excerpt can still be verified when it matches the source; short length alone is not accepted as proof.
+- When OpenSearch bulk indexing returns partial errors, EvidenceFlow attempts an owner-, tenant- and document-scoped compensating delete before raising the ingestion failure. Cleanup failure does not mask the original error and logs only the document ID plus exception metadata.
+
+These are source and CI results, not a live OpenSearch acceptance result.
+
+## Remaining production and external gates
+
+1. Run synthetic PDF, workbook and image ingestion against the deployed OpenSearch service, then verify exact citations and insufficient-evidence abstention through the authenticated Studio route.
+2. Test the compensating delete against a real partial bulk failure and confirm no orphan chunks remain. If OpenSearch is unavailable during cleanup, the error is logged; an operator reconciliation is still required.
+3. Verify document removal, index refresh, re-upload and owner isolation across concurrent real workspace sessions.
+4. Verify checkpoint persistence, retention, backup and restore against the hosted deployment; the 27 November health/readiness snapshot is historical only.
+5. Verify the live Gateway/BFF cookie, handoff, session revocation and browser stream flow. The Studio Worker is external to this repository.
+6. Do not describe the service as production-accepted from API health or CI alone.
+
 ## Local reproducibility
 
 Start the API with Docker Compose:
