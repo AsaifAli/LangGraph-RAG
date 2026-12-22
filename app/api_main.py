@@ -544,6 +544,7 @@ async def exchange_session(payload: SessionExchangeRequest, request: Request):
         "X-Studio-Workspace-Client-Id",
         "X-Studio-Workspace-Timestamp",
         "X-Studio-Workspace-Signature",
+        "X-Studio-Workspace-Nonce",
     )
     identity_headers = {
         name: request.headers.get(name, "").strip()
