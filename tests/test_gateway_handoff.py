@@ -308,6 +308,7 @@ def test_exchange_forwards_only_valid_studio_workspace_identity_headers(monkeypa
         "X-Studio-Workspace-Client-Id": "11111111-1111-4111-8111-111111111111",
         "X-Studio-Workspace-Timestamp": "1800000000",
         "X-Studio-Workspace-Signature": "b" * 64,
+        "X-Studio-Workspace-Nonce": "n" * 32,
     }
 
     exchange_handoff_code(
@@ -319,6 +320,31 @@ def test_exchange_forwards_only_valid_studio_workspace_identity_headers(monkeypa
     assert fake_opener.request.get_header("X-studio-workspace-client-id") == identity["X-Studio-Workspace-Client-Id"]
     assert fake_opener.request.get_header("X-studio-workspace-timestamp") == identity["X-Studio-Workspace-Timestamp"]
     assert fake_opener.request.get_header("X-studio-workspace-signature") == identity["X-Studio-Workspace-Signature"]
+    assert fake_opener.request.get_header("X-studio-workspace-nonce") == identity["X-Studio-Workspace-Nonce"]
+
+
+def test_exchange_preserves_legacy_workspace_identity_during_v2_rollout(monkeypatch):
+    expected_url = "https://portfolio-llm-gateway.onrender.com/v1/demo/session/exchange"
+    fake_opener = FakeOpener(
+        {
+            "access_token": "signed-session-token",
+            "expires_in": 900,
+            "target_project": "evidenceflow",
+            "owner_scope": "a" * 64,
+        },
+        expected_url,
+    )
+    monkeypatch.setattr(gateway_handoff, "build_opener", lambda *args: fake_opener)
+    exchange_handoff_code(
+        "a" * 43,
+        gateway_url="https://portfolio-llm-gateway.onrender.com",
+        identity_headers={
+            "X-Studio-Workspace-Client-Id": "11111111-1111-4111-8111-111111111111",
+            "X-Studio-Workspace-Timestamp": "1800000000",
+            "X-Studio-Workspace-Signature": "b" * 64,
+        },
+    )
+    assert fake_opener.request.get_header("X-studio-workspace-nonce") is None
 
 
 def test_exchange_rejects_partial_or_malformed_workspace_identity_before_network(monkeypatch):
