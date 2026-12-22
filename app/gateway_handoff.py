@@ -24,6 +24,7 @@ WORKSPACE_IDENTITY_HEADERS = (
     "X-Studio-Workspace-Client-Id",
     "X-Studio-Workspace-Timestamp",
     "X-Studio-Workspace-Signature",
+    "X-Studio-Workspace-Nonce",
 )
 WORKSPACE_CLIENT_ID_PATTERN = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -31,6 +32,7 @@ WORKSPACE_CLIENT_ID_PATTERN = re.compile(
 )
 WORKSPACE_TIMESTAMP_PATTERN = re.compile(r"^[0-9]{10}$")
 WORKSPACE_SIGNATURE_PATTERN = re.compile(r"^[a-f0-9]{64}$", re.IGNORECASE)
+WORKSPACE_NONCE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 MAX_RESPONSE_BYTES = 64 * 1024
 
 CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
@@ -220,27 +222,31 @@ def _validated_workspace_identity_headers(
     }
     if not supplied:
         return {}
-    if len(supplied) != len(WORKSPACE_IDENTITY_HEADERS) or any(
-        not supplied.get(name) for name in WORKSPACE_IDENTITY_HEADERS
-    ):
+    required = WORKSPACE_IDENTITY_HEADERS[:3]
+    if any(not supplied.get(name) for name in required):
         raise GatewayHandoffError("The workspace identity assertion is incomplete.")
 
     client_id = supplied[WORKSPACE_IDENTITY_HEADERS[0]]
     timestamp = supplied[WORKSPACE_IDENTITY_HEADERS[1]]
     signature = supplied[WORKSPACE_IDENTITY_HEADERS[2]]
+    nonce = supplied.get(WORKSPACE_IDENTITY_HEADERS[3], "")
     if (
         not WORKSPACE_CLIENT_ID_PATTERN.fullmatch(client_id)
         or not WORKSPACE_TIMESTAMP_PATTERN.fullmatch(timestamp)
         or int(timestamp) <= 0
         or not WORKSPACE_SIGNATURE_PATTERN.fullmatch(signature)
+        or (nonce and not WORKSPACE_NONCE_PATTERN.fullmatch(nonce))
     ):
         raise GatewayHandoffError("The workspace identity assertion is invalid.")
 
-    return {
+    result = {
         WORKSPACE_IDENTITY_HEADERS[0]: client_id.lower(),
         WORKSPACE_IDENTITY_HEADERS[1]: timestamp,
         WORKSPACE_IDENTITY_HEADERS[2]: signature.lower(),
     }
+    if nonce:
+        result[WORKSPACE_IDENTITY_HEADERS[3]] = nonce
+    return result
 
 
 def verify_gateway_session(
