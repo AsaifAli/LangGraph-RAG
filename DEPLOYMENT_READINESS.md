@@ -101,3 +101,12 @@ Start the API with Docker Compose:
     docker compose up --build
 
 The API listens on port 8000 in the container and is mapped to port 18000 on the local host. Use the interactive reference at /docs.
+
+## Coordinated portfolio remediation — current code and CI — 22 December 2026
+
+Current main commit: `f553ccf4068460a78c7f891786264bd977e736b4`.
+GitHub Actions: [CI run 50973564818](https://github.com/AsaifAli/LangGraph-RAG/actions/runs/50973564818) — **passed, 234 passed, 22 warnings**.
+
+The current session integration also forwards the Studio v2 workspace assertion nonce through the EvidenceFlow API exchange to the Gateway. Gateway nonce consumption is atomic and rejects replay; EvidenceFlow’s consumer still independently validates the project session, owner scope, and revocation status on protected requests. The short/empty excerpt citation fix and owner-scoped ingest/delete receipt/reconciliation behavior remain covered by repository tests.
+
+**Still partial/external:** deployed Studio Worker v2 rollout must be confirmed before Gateway v1 assertion compatibility is retired. Real OpenSearch partial-bulk-failure compensation, cross-instance concurrent workspace metadata writes, production owner-isolation under concurrent sessions, hosted checkpoint persistence/retention/backup/restore, and authenticated browser streaming are not established by this CI run. Run synthetic uploads/retrieval/citations/abstention/revoke against the deployed OpenSearch and Studio path before production acceptance.
