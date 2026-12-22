@@ -357,6 +357,7 @@ def test_evidenceflow_exchange_forwards_studio_workspace_identity(monkeypatch):
             "X-Studio-Workspace-Client-Id": "11111111-1111-4111-8111-111111111111",
             "X-Studio-Workspace-Timestamp": "1800000000",
             "X-Studio-Workspace-Signature": "b" * 64,
+            "X-Studio-Workspace-Nonce": "n" * 32,
         },
     )
 
@@ -368,6 +369,7 @@ def test_evidenceflow_exchange_forwards_studio_workspace_identity(monkeypatch):
             "X-Studio-Workspace-Client-Id": "11111111-1111-4111-8111-111111111111",
             "X-Studio-Workspace-Timestamp": "1800000000",
             "X-Studio-Workspace-Signature": "b" * 64,
+            "X-Studio-Workspace-Nonce": "n" * 32,
         },
     }
 
