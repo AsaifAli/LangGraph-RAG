@@ -1,6 +1,6 @@
 # API-only EvidenceFlow service. The client workspace consumes the API
 # through the Studio same-origin proxy; no standalone UI is built or served.
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libreoffice-writer libreoffice-impress curl \
