@@ -677,6 +677,49 @@ def test_safe_outcome_exposes_bounded_graph_provenance_without_internal_scope():
 
 
 
+def test_safe_outcome_hides_unrelated_documents_from_web_only_answers():
+    outcome = api_main._safe_outcome({
+        "final_answer": "The public answer is supported by web research [WEB: W1].",
+        "source_mode": "web",
+        "used_knowledge_base": True,
+        "used_web": True,
+        "chunks": [{
+            "evidence_id": "E1",
+            "document_id": "unrelated-quotation",
+            "content": "A supplier quotation unrelated to the public question.",
+            "meta_data": {"source_name": "01_supplier_alpha.txt"},
+        }],
+        "web_sources": [{
+            "evidence_id": "W1",
+            "title": "Public source",
+            "url": "https://example.com",
+            "content": "Public source excerpt.",
+        }],
+    })
+
+    assert outcome["chunks"] == []
+    assert outcome["used_knowledge_base"] is False
+    assert "supplier quotation" not in outcome["final_answer"].lower()
+
+
+def test_safe_outcome_hides_retrieved_documents_not_cited_in_the_answer():
+    outcome = api_main._safe_outcome({
+        "final_answer": "The public fact is independently verified [W1](#web-source-W1).",
+        "source_mode": "both",
+        "used_knowledge_base": True,
+        "chunks": [{
+            "evidence_id": "E1",
+            "document_id": "unrelated-quotation",
+            "content": "A retrieved but unused quotation.",
+            "meta_data": {"source_name": "01_supplier_alpha.txt"},
+        }],
+        "web_sources": [{"evidence_id": "W1", "url": "https://example.com"}],
+    })
+
+    assert outcome["chunks"] == []
+    assert outcome["used_knowledge_base"] is False
+
+
 def test_graph_expansion_metrics_count_internal_retrieved_chunk_dataclasses():
     from retrieval.rag_pipeline import RetrievedChunk
 

@@ -33,3 +33,11 @@ def test_supplier_quote_fairness_question_uses_independent_external_evidence():
     assert classify_source_intent(
         "Is this supplier quote fair, overpriced, or a good deal?"
     ) == "both"
+
+
+def test_public_office_question_uses_web_without_search_keyword():
+    assert classify_source_intent("Who is the PM of Bangladesh?") == "web"
+
+
+def test_full_public_office_title_uses_web_without_search_keyword():
+    assert classify_source_intent("Who is the Prime Minister of Bangladesh?") == "web"

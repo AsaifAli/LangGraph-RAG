@@ -119,6 +119,10 @@ from shared.quality import citation_quality, evidence_conflict_candidates, numer
 from shared.guardrails import build_trust_status, detect_secret_leakage, scan_untrusted_content, validate_query, validate_tool_query
 from tools.primary_source_mcp import KatzillaMCPClient, get_primary_source_mcp
 from shared.source_policy import classify_source_intent
+from shared.evidence_display import (
+    filter_relevant_document_analyses,
+    filter_verified_document_chunks,
+)
 from retrieval.rag_pipeline import (
     DEFAULT_BACKEND,
     DEFAULT_MAX_WEB_SEARCH_CALLS,
@@ -1160,12 +1164,27 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
 
     async def synthesize(state: GraphState) -> dict:
         source_mode = state.get("source_mode") or "auto"
+        relevant_chunk_analyses = filter_relevant_document_analyses(
+            state.get("chunk_analyses") or []
+        )
         if source_mode == "both" and not state.get("chunks"):
             message = (
                 "I could not retrieve the uploaded document evidence needed for this comparison. "
                 "The external research may be available, but I will not present a web-only result "
                 "as a comparison against a document I could not inspect. Check the document scope "
                 "or upload the relevant quotation again, then retry."
+            )
+            return {"final_answer": message, "messages": [AIMessage(content=message)]}
+        if (
+            source_mode == "both"
+            and state.get("kb_mode", "SEARCH") == "SEARCH"
+            and state.get("chunks")
+            and not relevant_chunk_analyses
+        ):
+            message = (
+                "I could not find an uploaded-document passage relevant to this question. "
+                "External research may answer the public question, but I cannot present it "
+                "as a comparison against the uploaded document."
             )
             return {"final_answer": message, "messages": [AIMessage(content=message)]}
 
@@ -1194,8 +1213,10 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
                 f"Document {d['document_id']}:\n{d['summary']}" for d in state["document_summaries"]
             )
             kb_section = f"Knowledge base findings, by document:\n{lines}\n\n"
-        elif state.get("chunk_analyses"):
-            lines = "\n".join(f"[{c['evidence_id']}] {c['analysis']}" for c in state["chunk_analyses"])
+        elif relevant_chunk_analyses:
+            lines = "\n".join(
+                f"[{c['evidence_id']}] {c['analysis']}" for c in relevant_chunk_analyses
+            )
             kb_section = f"Knowledge base findings:\n{lines}\n\n"
         elif state.get("chunks") and state.get("kb_mode") == "SUMMARY":
             # SUMMARY mode deliberately bypasses chunk_analysis; raw fetched
@@ -1389,6 +1410,12 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
     web_sources = list(state_values.get("web_sources") or [])
     web_search_status = state_values.get("web_search_status") or "not_attempted"
     web_used = web_search_status == "succeeded" and bool(web_sources)
+    source_mode = state_values.get("source_mode") or "auto"
+    visible_chunks = filter_verified_document_chunks(
+        chunks,
+        verified_refs,
+        source_mode=source_mode,
+    )
     primary_source_used = bool(state_values.get("primary_source_meta", {}).get("ok"))
     abstain = should_abstain_from_kb(
         kb_requested=bool(state_values.get("needs_kb")),
@@ -1410,7 +1437,7 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
             "description": f"Analyze retrieved chunk {c['evidence_id']}",
             "result": c["analysis"],
         }
-        for c in (state_values.get("chunk_analyses") or [])
+        for c in filter_relevant_document_analyses(state_values.get("chunk_analyses") or [])
     ]
     delegations.extend(
         {
@@ -1431,13 +1458,13 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
 
     return {
         "final_answer": final_message,
-        "chunks": chunks,
-        "used_knowledge_base": bool(chunks),
+        "chunks": visible_chunks,
+        "used_knowledge_base": bool(visible_chunks),
         "used_web": web_used,
         "web_search_status": web_search_status,
         "web_search_error_code": state_values.get("web_search_error_code") or None,
         "web_sources": web_sources,
-        "source_mode": state_values.get("source_mode") or "auto",
+        "source_mode": source_mode,
         "used_primary_source": primary_source_used,
         "primary_source": state_values.get("primary_source_meta", {}),
         "web_evidence": state_values.get("web_summary", ""),

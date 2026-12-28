@@ -140,10 +140,19 @@ def _public_task_update(event: Any) -> dict[str, Any] | None:
     }
 
 
-def _strip_evidence_tags(value: str, *, web_sources: list[dict] | None = None) -> str:
-    """Convert verified document/web markers into links to their own source cards."""
+def _strip_evidence_tags(
+    value: str,
+    *,
+    web_sources: list[dict] | None = None,
+    document_evidence_ids: set[str] | None = None,
+) -> str:
+    """Link only document and web evidence that will actually be shown."""
     text = EVIDENCE_TAG_PATTERN.sub(
-        lambda match: f" [{match.group(1).upper()}](#evidence-{match.group(1).upper()})",
+        lambda match: (
+            f" [{match.group(1).upper()}](#evidence-{match.group(1).upper()})"
+            if document_evidence_ids is None or match.group(1).upper() in document_evidence_ids
+            else ""
+        ),
         str(value or ""),
     )
     allowed_web_ids = {
@@ -200,14 +209,19 @@ def _safe_outcome(outcome: dict[str, Any]) -> dict[str, Any]:
         if key in outcome
     }
     raw_web_sources = outcome.get("web_sources") if isinstance(outcome.get("web_sources"), list) else []
-    safe["final_answer"] = _strip_evidence_tags(
-        outcome.get("final_answer", ""),
-        web_sources=raw_web_sources,
-    )
+    raw_final_answer = str(outcome.get("final_answer", "") or "")
+    source_mode = str(outcome.get("source_mode") or "").strip().lower()
+    cited_document_ids = {
+        match.group(1).upper()
+        for match in re.finditer(r"\[EVID:\s*(E\d+)\]", raw_final_answer, re.IGNORECASE)
+    }
 
     chunks = []
     for chunk in outcome.get("chunks") or []:
         item = asdict(chunk) if is_dataclass(chunk) else dict(chunk)
+        evidence_id = str(item.get("evidence_id") or "").upper()
+        if source_mode == "web" or evidence_id not in cited_document_ids:
+            continue
         metadata = item.get("meta_data") if isinstance(item.get("meta_data"), dict) else {}
         item["meta_data"] = {
             key: metadata[key]
@@ -222,6 +236,13 @@ def _safe_outcome(outcome: dict[str, Any]) -> dict[str, Any]:
         item["content"] = str(item.get("content") or "")[:1400]
         chunks.append(item)
     safe["chunks"] = chunks[:8]
+    if "used_knowledge_base" in safe:
+        safe["used_knowledge_base"] = bool(chunks)
+    safe["final_answer"] = _strip_evidence_tags(
+        raw_final_answer,
+        web_sources=raw_web_sources,
+        document_evidence_ids={item["evidence_id"].upper() for item in chunks},
+    )
 
     web_sources = []
     for source in outcome.get("web_sources") or []:

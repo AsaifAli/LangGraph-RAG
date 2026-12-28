@@ -36,6 +36,12 @@ _EXTERNAL_FACTS = re.compile(
     r"public\s+records?|regulatory\s+(?:update|changes?)|latest\s+regulations?)\b",
     re.IGNORECASE,
 )
+_PUBLIC_OFFICE_QUESTION = re.compile(
+    r"\bwho\s+(?:is|was)\s+(?:currently\s+)?(?:the\s+)?"
+    r"(?:prime\s+minister|pm|president|head\s+of\s+state|head\s+of\s+government|"
+    r"chancellor|governor|mayor|chief\s+minister|foreign\s+minister|chief\s+justice|ceo)\b",
+    re.IGNORECASE,
+)
 
 
 def classify_source_intent(
@@ -58,6 +64,7 @@ def classify_source_intent(
     explicit_web = bool(_EXPLICIT_WEB.search(text))
     document_context = bool(_DOCUMENT_CONTEXT.search(text))
     external_fact = bool(_EXTERNAL_FACTS.search(text))
+    public_office_question = bool(_PUBLIC_OFFICE_QUESTION.search(text))
 
     if document_context and (explicit_web or external_fact):
         return "both"
@@ -65,6 +72,11 @@ def classify_source_intent(
         return "web"
     if document_context:
         return "documents"
+    # Public-office identity questions are time-sensitive even when the user
+    # does not explicitly say "current" or "search the web". Do not let the
+    # presence of an unrelated upload influence their source selection.
+    if public_office_question:
+        return "web"
     if external_fact and not primary_source_available:
         return "web"
     return "auto"
