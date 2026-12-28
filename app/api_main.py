@@ -208,9 +208,25 @@ def _safe_outcome(outcome: dict[str, Any]) -> dict[str, Any]:
         )
         if key in outcome
     }
-    raw_web_sources = outcome.get("web_sources") if isinstance(outcome.get("web_sources"), list) else []
     raw_final_answer = str(outcome.get("final_answer", "") or "")
     source_mode = str(outcome.get("source_mode") or "").strip().lower()
+    web_search_status = str(outcome.get("web_search_status") or "not_attempted")
+    current_turn_used_web = (
+        source_mode in {"web", "both"}
+        and outcome.get("used_web") is True
+        and web_search_status == "succeeded"
+    )
+    raw_web_sources = (
+        outcome.get("web_sources")
+        if current_turn_used_web and isinstance(outcome.get("web_sources"), list)
+        else []
+    )
+    if "used_web" in safe:
+        safe["used_web"] = bool(raw_web_sources)
+    if "web_search_status" in safe and not current_turn_used_web:
+        safe["web_search_status"] = "not_attempted"
+    if not current_turn_used_web:
+        safe.pop("web_search_error_code", None)
     cited_document_ids = {
         match.group(1).upper()
         for match in re.finditer(r"\[EVID:\s*(E\d+)\]", raw_final_answer, re.IGNORECASE)
@@ -245,7 +261,7 @@ def _safe_outcome(outcome: dict[str, Any]) -> dict[str, Any]:
     )
 
     web_sources = []
-    for source in outcome.get("web_sources") or []:
+    for source in raw_web_sources:
         source_data = asdict(source) if is_dataclass(source) else (
             dict(source) if isinstance(source, dict) else jsonable_encoder(source)
         )

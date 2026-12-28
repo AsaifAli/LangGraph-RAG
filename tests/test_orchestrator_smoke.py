@@ -472,6 +472,78 @@ def test_failed_web_search_is_not_reported_as_successful_external_research():
 
 
 @pytest.mark.asyncio
+async def test_checkpointed_turn_does_not_reuse_previous_web_evidence(monkeypatch):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    async def supplier_chunks(*args, **kwargs):
+        return [
+            core.RetrievedChunk(
+                evidence_id="E1",
+                document_id="supplier-gamma",
+                content="Gamma Tech Services estimated total including taxes: USD 12,150.",
+                score=0.99,
+                meta_data={"source_name": "03_supplier_gamma.txt"},
+            )
+        ]
+
+    class MultiTurnModel:
+        def __init__(self):
+            self.prompts = []
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, prompt):
+            text = str(prompt)
+            self.prompts.append(text)
+            if "Web search summary" in text:
+                return AIMessage(content="The public standard is described by the source [WEB: W1].")
+            return AIMessage(content="Gamma's estimated total is USD 12,150 [EVID: E1].")
+
+    monkeypatch.setattr(core, "fetch_all_document_chunks", supplier_chunks)
+    model = MultiTurnModel()
+    graph = core._build_graph(
+        model=model,
+        web_search_tool=SuccessfulWebSearch(),
+        primary_source_mcp=SimpleNamespace(available=False),
+    ).compile(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "web-to-doc-turn-isolation"}}
+
+    first_turn = await graph.ainvoke(
+        {
+            "messages": [HumanMessage(content="Search the web for the latest safety standards.")],
+            "document_ids": ["supplier-gamma"],
+        },
+        config=config,
+    )
+    assert first_turn["source_mode"] == "web"
+    assert first_turn["web_search_status"] == "succeeded"
+    assert [source["evidence_id"] for source in first_turn["web_sources"]] == ["W1"]
+
+    second_turn = await graph.ainvoke(
+        {
+            "messages": [HumanMessage(content="Summarize the uploaded supplier quotation.")],
+            "document_ids": ["supplier-gamma"],
+            "document_names": {"supplier-gamma": "03_supplier_gamma.txt"},
+        },
+        config=config,
+    )
+
+    assert second_turn["source_mode"] == "documents"
+    assert second_turn["needs_web"] is False
+    assert second_turn["web_search_status"] == "not_attempted"
+    assert second_turn["web_search_error_code"] == ""
+    assert second_turn["web_sources"] == []
+    assert second_turn["web_summary"] == ""
+    assert second_turn["web_query"] == ""
+    assert "Web search summary" not in model.prompts[-1]
+    assert "Official standards page" not in model.prompts[-1]
+    assert second_turn["chunk_analyses"] == []
+    assert second_turn["document_summaries"] == []
+    assert second_turn["guardrail_findings"] == []
+
+
+@pytest.mark.asyncio
 async def test_quote_market_comparison_requires_both_uploaded_evidence_and_web_results(monkeypatch):
     async def no_document_chunks(*args, **kwargs):
         return []

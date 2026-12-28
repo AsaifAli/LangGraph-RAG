@@ -720,6 +720,36 @@ def test_safe_outcome_hides_retrieved_documents_not_cited_in_the_answer():
     assert outcome["used_knowledge_base"] is False
 
 
+def test_safe_outcome_does_not_reuse_prior_web_sources_for_document_only_turn():
+    outcome = api_main._safe_outcome({
+        "final_answer": "Gamma's estimated total is USD 12,150 [EVID: E2]. Old source [WEB: W1].",
+        "source_mode": "documents",
+        "used_knowledge_base": True,
+        "used_web": True,
+        "web_search_status": "succeeded",
+        "web_search_error_code": "",
+        "chunks": [{
+            "evidence_id": "E2",
+            "document_id": "supplier-gamma",
+            "content": "Gamma Tech Services estimated total including taxes: USD 12,150.",
+            "meta_data": {"source_name": "03_supplier_gamma.txt"},
+        }],
+        "web_sources": [{
+            "evidence_id": "W1",
+            "title": "Previous Bangladesh search",
+            "url": "https://example.com/old-search",
+            "content": "Old unrelated source.",
+        }],
+    })
+
+    assert outcome["web_sources"] == []
+    assert outcome["used_web"] is False
+    assert outcome["web_search_status"] == "not_attempted"
+    assert "web-source-W1" not in outcome["final_answer"]
+    assert "old-search" not in outcome["final_answer"]
+
+
+
 def test_graph_expansion_metrics_count_internal_retrieved_chunk_dataclasses():
     from retrieval.rag_pipeline import RetrievedChunk
 

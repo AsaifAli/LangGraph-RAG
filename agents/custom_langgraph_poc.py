@@ -112,7 +112,7 @@ from typing import Annotated, Any, Callable, AsyncIterator, TypedDict
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 
-from langgraph.types import RetryPolicy
+from langgraph.types import Overwrite, RetryPolicy
 
 from shared.document_file_mentions import contains_document_filename
 from shared.quality import citation_quality, evidence_conflict_candidates, numeric_support, should_abstain_from_kb
@@ -577,6 +577,38 @@ class GraphState(TypedDict, total=False):
     guardrail_findings: Annotated[list[dict], operator.add]
 
 
+def _reset_turn_scoped_state() -> dict[str, Any]:
+    """Clear transient research data while preserving checkpointed chat history.
+
+    Reducer-backed list fields use Overwrite so a new turn replaces, rather
+    than appends to, the prior turn's research findings.
+    """
+    return {
+        "needs_kb": False,
+        "needs_web": False,
+        "needs_primary_source": False,
+        "kb_mode": "SEARCH",
+        "contextualized_query": "",
+        "rewritten_query": "",
+        "web_search_query": "",
+        "source_mode": "auto",
+        "web_search_status": "not_attempted",
+        "web_search_error_code": "",
+        "web_sources": [],
+        "primary_source_query": "",
+        "primary_source_agent": "",
+        "primary_source_action": "",
+        "primary_source_params": {},
+        "chunks": [],
+        "chunk_analyses": Overwrite([]),
+        "document_summaries": Overwrite([]),
+        "web_summary": "",
+        "web_query": "",
+        "final_answer": "",
+        "guardrail_findings": Overwrite([]),
+    }
+
+
 @tool(parse_docstring=True)
 def search_knowledge_base(query: str, mode: str) -> str:
     """Search the internal knowledge base of uploaded documents and policies.
@@ -729,15 +761,17 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
 
     async def rewrite_query(state: GraphState) -> dict:
         history = state.get("messages") or []
+        reset = _reset_turn_scoped_state()
         if not history:
-            return {"rewritten_query": ""}
+            return reset
         current_query = content_to_text(history[-1].content).strip()
         rewritten = await _rewrite_followup_query(
             model,
             current_query,
             list(history[:-1]),
         )
-        return {"rewritten_query": rewritten}
+        reset["rewritten_query"] = rewritten
+        return reset
 
     async def route(state: GraphState) -> dict:
         history = state.get("messages") or []
@@ -1407,10 +1441,14 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
         final_message = "I can't safely return that result because the generated response appears to contain credential-like content. The answer was blocked."
         quality["quality_label"] = "BLOCKED"
 
-    web_sources = list(state_values.get("web_sources") or [])
-    web_search_status = state_values.get("web_search_status") or "not_attempted"
-    web_used = web_search_status == "succeeded" and bool(web_sources)
     source_mode = state_values.get("source_mode") or "auto"
+    web_search_status = state_values.get("web_search_status") or "not_attempted"
+    web_sources = (
+        list(state_values.get("web_sources") or [])
+        if source_mode in {"web", "both"} and web_search_status == "succeeded"
+        else []
+    )
+    web_used = bool(web_sources)
     visible_chunks = filter_verified_document_chunks(
         chunks,
         verified_refs,
@@ -1447,7 +1485,7 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
         }
         for d in (state_values.get("document_summaries") or [])
     )
-    if state_values.get("web_summary"):
+    if web_used and state_values.get("web_summary"):
         delegations.append(
             {
                 "subagent_type": "web-research",
@@ -1462,12 +1500,16 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
         "used_knowledge_base": bool(visible_chunks),
         "used_web": web_used,
         "web_search_status": web_search_status,
-        "web_search_error_code": state_values.get("web_search_error_code") or None,
+        "web_search_error_code": (
+            (state_values.get("web_search_error_code") or None)
+            if source_mode in {"web", "both"}
+            else None
+        ),
         "web_sources": web_sources,
         "source_mode": source_mode,
         "used_primary_source": primary_source_used,
         "primary_source": state_values.get("primary_source_meta", {}),
-        "web_evidence": state_values.get("web_summary", ""),
+        "web_evidence": state_values.get("web_summary", "") if web_used else "",
         "primary_source_evidence": state_values.get("primary_source_summary", ""),
         "grounding_status": verified.grounding_status if verified else None,
         "abstained": abstain,
