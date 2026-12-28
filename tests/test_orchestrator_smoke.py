@@ -525,6 +525,9 @@ async def test_checkpointed_turn_does_not_reuse_previous_web_evidence(monkeypatc
             "messages": [HumanMessage(content="Summarize the uploaded supplier quotation.")],
             "document_ids": ["supplier-gamma"],
             "document_names": {"supplier-gamma": "03_supplier_gamma.txt"},
+            "tenant_schema": "test_tenant",
+            "platform_tenant_id": "test_platform",
+            "owner_scope": "test_owner",
         },
         config=config,
     )
