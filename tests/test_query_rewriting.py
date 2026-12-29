@@ -470,3 +470,27 @@ def test_both_documents_resolves_to_collection_when_exactly_two_exist():
         "selected_document_ids": ["doc-a", "doc-b"],
     }
 
+
+def test_generic_collection_comparison_resolves_without_model_router():
+    catalogue = [
+        {"document_id": "doc-a", "name": "annual_report.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "implementation_plan.xlsx", "position": 2},
+    ]
+    model = StubRewriteModel(
+        '{"rewritten_query":"incorrect","document_scope":"ambiguous","selected_document_ids":[]}'
+    )
+
+    result = asyncio.run(
+        _rewrite_query_context(
+            model,
+            "Compare the documents and give the strongest overall option.",
+            [],
+            catalogue,
+        )
+    )
+
+    assert result["document_scope_resolution"] == "all"
+    assert result["selected_document_ids"] == ["doc-a", "doc-b"]
+    assert result["document_inventory_requested"] is False
+    assert model.calls == []
+

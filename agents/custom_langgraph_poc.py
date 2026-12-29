@@ -502,6 +502,19 @@ async def _rewrite_query_context(
             "document_inventory_requested": True,
         }
 
+    if _requests_complete_document_collection(original):
+        resolution = _normalize_document_scope_resolution(
+            {"document_scope": "all", "selected_document_ids": []},
+            catalogue,
+            original,
+            prior_messages,
+        )
+        return {
+            "rewritten_query": original,
+            **resolution,
+            "document_inventory_requested": False,
+        }
+
     should_resolve = _needs_document_context_resolution(original, prior_messages, catalogue)
     if not should_resolve:
         return {
