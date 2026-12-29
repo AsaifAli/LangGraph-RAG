@@ -41,3 +41,17 @@ def test_public_office_question_uses_web_without_search_keyword():
 
 def test_full_public_office_title_uses_web_without_search_keyword():
     assert classify_source_intent("Who is the Prime Minister of Bangladesh?") == "web"
+
+
+
+def test_public_office_question_is_classified_by_semantic_router_not_keyword_special_case():
+    # Source policy handles explicit source directives. Public-fact intent is
+    # a semantic routing decision, not a hard-coded list of office titles.
+    assert classify_source_intent("Who is the PM of Bangladesh?") == "auto"
+
+
+def test_named_entity_question_is_not_assumed_to_name_a_document():
+    # A company/entity can be mentioned inside any authorised document even
+    # when its name is absent from the filename. The router should search the
+    # authorised corpus rather than guess a document from a scenario keyword.
+    assert classify_source_intent("Tell me about Gamma supplier") == "auto"
