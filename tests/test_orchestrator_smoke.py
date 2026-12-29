@@ -629,3 +629,17 @@ def test_full_document_target_does_not_fall_back_when_a_single_named_file_is_mis
         ["only-doc", "other-doc"],
         {"only-doc": "01_supplier_alpha.txt", "other-doc": "annual_budget.xlsx"},
     ) == []
+
+
+
+def test_unavailable_named_supplier_is_explicitly_detected_not_resolved_to_another_file():
+    ids = ["alpha-id", "gamma-id"]
+    names = {
+        "alpha-id": "01_supplier_alpha.txt",
+        "gamma-id": "02_supplier_gamma.txt",
+    }
+
+    assert core._named_supplier_reference("summarize supplier delta") == "delta"
+    assert core._named_supplier_reference("tell me about Gamma supplier") == "gamma"
+    assert core._named_supplier_reference("summarize the suppliers") is None
+    assert core._resolve_named_document_targets("supplier delta", ids, names) == []

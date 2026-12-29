@@ -232,6 +232,23 @@ def _is_all_documents_summary_request(query: str) -> bool:
     return asks_for_summary and plural_scope
 
 
+def _named_supplier_reference(query: str) -> str | None:
+    """Return an explicitly named supplier/vendor alias, if one is present."""
+    text = str(query or "").strip().lower()
+    patterns = (
+        r"\b(?:supplier|vendor)\s+(?:named\s+)?([a-z][a-z0-9_-]{1,40})\b",
+        r"\b([a-z][a-z0-9_-]{1,40})\s+(?:supplier|vendor)\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if not match:
+            continue
+        alias = match.group(1).lower().strip("_-")
+        if alias and alias not in _GENERIC_DOCUMENT_NAME_TOKENS:
+            return alias
+    return None
+
+
 def _is_both_supplier_comparison_request(query: str) -> bool:
     text = str(query or "")
     return bool(
@@ -634,6 +651,7 @@ class GraphState(TypedDict, total=False):
     document_ids: list[str]
     document_names: dict[str, str]  # document_id -> display name, for SUMMARY-mode targeting
     full_fetch_document_ids: list[str]  # explicit app-resolved whole-document targets for this turn
+    full_fetch_scope_resolved: bool  # True even when explicit resolution produces an empty target set
     top_k: int
     needs_kb: bool
     needs_web: bool
@@ -671,6 +689,7 @@ def _reset_turn_scoped_state() -> dict[str, Any]:
         "needs_primary_source": False,
         "kb_mode": "SEARCH",
         "full_fetch_document_ids": [],
+        "full_fetch_scope_resolved": False,
         "contextualized_query": "",
         "rewritten_query": "",
         "web_search_query": "",
@@ -914,6 +933,7 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
                 "needs_primary_source": False,
                 "kb_mode": "SUMMARY",
                 "full_fetch_document_ids": list(document_ids),
+                "full_fetch_scope_resolved": True,
                 "contextualized_query": fallback_query,
                 "source_mode": "documents",
             }
@@ -927,6 +947,7 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
                     "needs_primary_source": False,
                     "kb_mode": "COMPARE",
                     "full_fetch_document_ids": supplier_targets,
+                    "full_fetch_scope_resolved": True,
                     "contextualized_query": fallback_query,
                     "source_mode": "documents",
                 }
@@ -942,6 +963,22 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
                     "needs_primary_source": False,
                     "kb_mode": "SUMMARY",
                     "full_fetch_document_ids": named_targets,
+                    "full_fetch_scope_resolved": True,
+                    "contextualized_query": fallback_query,
+                    "source_mode": "documents",
+                }
+
+            # A named supplier is a hard document target. When it is not in
+            # the authorised scope, resolve to zero documents rather than
+            # broadening retrieval to another supplier's quotation.
+            if _named_supplier_reference(fallback_query):
+                return {
+                    "needs_kb": True,
+                    "needs_web": False,
+                    "needs_primary_source": False,
+                    "kb_mode": "SUMMARY",
+                    "full_fetch_document_ids": [],
+                    "full_fetch_scope_resolved": True,
                     "contextualized_query": fallback_query,
                     "source_mode": "documents",
                 }
@@ -1041,8 +1078,14 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
             # two-or-more it was asked to compare — same fetch mechanism,
             # same downstream document_summaries rollup, only the target
             # resolution differs (both handled by _resolve_full_fetch_targets).
-            target_ids = list(state.get("full_fetch_document_ids") or []) or _resolve_full_fetch_targets(
-                state["contextualized_query"], state["document_ids"], state.get("document_names") or {}
+            target_ids = (
+                list(state.get("full_fetch_document_ids") or [])
+                if state.get("full_fetch_scope_resolved") is True
+                else _resolve_full_fetch_targets(
+                    state["contextualized_query"],
+                    state["document_ids"],
+                    state.get("document_names") or {},
+                )
             )
             results = await asyncio.gather(
                 *[
