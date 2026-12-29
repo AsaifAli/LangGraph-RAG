@@ -729,6 +729,11 @@ def search_web(query: str) -> str:
 
 def _resolve_full_fetch_targets(query: str, document_ids: list[str], document_names: dict[str, str]) -> list[str]:
     """Resolve whole-document retrieval from exact names or distinctive filename aliases."""
+    # Preserve the long-standing single-document rule: with exactly one file
+    # in scope, that file is the only sensible target. With multiple files,
+    # explicit missing filenames stay fail-closed instead of falling back.
+    if len(document_ids) <= 1:
+        return list(document_ids)
     matched = _resolve_named_document_targets(query, document_ids, document_names)
     if matched:
         return matched

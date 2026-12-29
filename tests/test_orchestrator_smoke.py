@@ -626,6 +626,6 @@ def test_compare_both_suppliers_resolves_only_an_unambiguous_pair():
 def test_full_document_target_does_not_fall_back_when_a_single_named_file_is_missing():
     assert core._resolve_full_fetch_targets(
         "summarize missing_supplier.pdf",
-        ["only-doc"],
-        {"only-doc": "01_supplier_alpha.txt"},
+        ["only-doc", "other-doc"],
+        {"only-doc": "01_supplier_alpha.txt", "other-doc": "annual_budget.xlsx"},
     ) == []
