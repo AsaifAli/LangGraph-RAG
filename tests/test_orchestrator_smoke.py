@@ -479,10 +479,10 @@ async def test_checkpointed_turn_does_not_reuse_previous_web_evidence(monkeypatc
         return [
             core.RetrievedChunk(
                 evidence_id="E1",
-                document_id="supplier-gamma",
-                content="Gamma Tech Services estimated total including taxes: USD 12,150.",
+                document_id="agreement-document",
+                content="The agreement term is 12 months.",
                 score=0.99,
-                meta_data={"source_name": "03_supplier_gamma.txt"},
+                meta_data={"source_name": "agreement.txt"},
             )
         ]
 
@@ -496,9 +496,15 @@ async def test_checkpointed_turn_does_not_reuse_previous_web_evidence(monkeypatc
         async def ainvoke(self, prompt):
             text = str(prompt)
             self.prompts.append(text)
+            if "document-reference resolver" in text:
+                return AIMessage(content=json.dumps({
+                    "rewritten_query": "Summarize the uploaded agreement.",
+                    "document_scope": "selected",
+                    "selected_document_ids": ["agreement-document"],
+                }))
             if "Web search summary" in text:
                 return AIMessage(content="The public standard is described by the source [WEB: W1].")
-            return AIMessage(content="Gamma's estimated total is USD 12,150 [EVID: E1].")
+            return AIMessage(content="The agreement term is 12 months [EVID: E1].")
 
     monkeypatch.setattr(core, "fetch_all_document_chunks", supplier_chunks)
     model = MultiTurnModel()
@@ -512,7 +518,7 @@ async def test_checkpointed_turn_does_not_reuse_previous_web_evidence(monkeypatc
     first_turn = await graph.ainvoke(
         {
             "messages": [HumanMessage(content="Search the web for the latest safety standards.")],
-            "document_ids": ["supplier-gamma"],
+            "document_ids": ["agreement-document"],
         },
         config=config,
     )
@@ -522,9 +528,9 @@ async def test_checkpointed_turn_does_not_reuse_previous_web_evidence(monkeypatc
 
     second_turn = await graph.ainvoke(
         {
-            "messages": [HumanMessage(content="Summarize the uploaded supplier quotation.")],
-            "document_ids": ["supplier-gamma"],
-            "document_names": {"supplier-gamma": "03_supplier_gamma.txt"},
+            "messages": [HumanMessage(content="Summarize the uploaded agreement.")],
+            "document_ids": ["agreement-document"],
+            "document_names": {"agreement-document": "agreement.txt"},
             "tenant_schema": "test_tenant",
             "platform_tenant_id": "test_platform",
             "owner_scope": "test_owner",
@@ -547,11 +553,20 @@ async def test_checkpointed_turn_does_not_reuse_previous_web_evidence(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_quote_market_comparison_requires_both_uploaded_evidence_and_web_results(monkeypatch):
+async def test_document_plus_current_external_benchmark_uses_both_sources(monkeypatch):
     async def no_document_chunks(*args, **kwargs):
         return []
 
     monkeypatch.setattr(core, "fetch_all_document_chunks", no_document_chunks)
+
+    async def resolved_contract_scope(model, query, prior_messages, document_catalog=None):
+        return {
+            "rewritten_query": query,
+            "document_scope_resolution": "selected",
+            "selected_document_ids": ["contract-document"],
+        }
+
+    monkeypatch.setattr(core, "_rewrite_query_context", resolved_contract_scope)
     model = FixedAnswerModel()
     graph = core._build_graph(
         model=model,
@@ -561,8 +576,8 @@ async def test_quote_market_comparison_requires_both_uploaded_evidence_and_web_r
 
     result = await graph.ainvoke(
         {
-            "messages": [HumanMessage(content="Compare this supplier quotation with the going market rate and tell me if it is fair.")],
-            "document_ids": ["supplier-quote"],
+            "messages": [HumanMessage(content="Compare this uploaded contract with the latest regulatory benchmark and assess its compliance.")],
+            "document_ids": ["contract-document"],
             "tenant_schema": "test_tenant",
             "platform_tenant_id": "test_platform",
             "owner_scope": "test_owner",

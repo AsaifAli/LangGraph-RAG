@@ -155,8 +155,7 @@ _CONTEXTUAL_QUERY_CUES = re.compile(
 _DOCUMENT_REFERENCE_CUES = re.compile(
     r"\b(?:document|documents|file|files|upload|uploaded|attachment|attachments|"
     r"record|records|report|reports|contract|contracts|agreement|agreements|"
-    r"policy|policies|quote|quotes|quotation|quotations|proposal|proposals|"
-    r")\b",
+    r"policy|policies|quote|quotes|quotation|quotations|proposal|proposals)\b",
     re.IGNORECASE,
 )
 _CATALOGUE_STOPWORDS = {
