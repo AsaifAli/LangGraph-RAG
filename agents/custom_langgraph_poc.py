@@ -167,6 +167,18 @@ _CATALOGUE_STOPWORDS = {
     "the", "and", "for", "with", "from", "into", "this", "that", "these", "those",
     "final", "draft", "copy", "version", "revised", "updated", "new", "old",
 }
+_CATALOGUE_REFERENCE_STOPWORDS = _CATALOGUE_STOPWORDS | {
+    "compare", "comparison", "contrast", "summarize", "summarise", "summary", "overview",
+    "both", "either", "neither", "first", "second", "third", "fourth", "last", "latest",
+    "previous", "earlier", "same", "another", "other", "one", "uploaded", "attached",
+    "provided", "this", "that", "these", "those", "the", "in", "on", "from", "about",
+    "for", "with", "and", "or", "of", "to", "is", "are", "which", "what", "who",
+    "tell", "show", "me", "please", "document", "documents", "file", "files",
+    "attachment", "attachments", "record", "records",
+}
+_GROUP_REFERENCE_FILLER = {
+    "the", "these", "those", "our", "their", "my", "of", "uploaded", "attached", "provided",
+}
 
 
 _QUERY_REWRITE_SYSTEM_PROMPT = """You are a query rewriter and document-reference resolver for a secure document research system.
@@ -181,7 +193,7 @@ Choose document_scope:
 - "ambiguous": the user intends to refer to uploaded document(s), but the catalogue and recent conversation do not resolve the intended target(s) safely. Do not guess.
 - "not_applicable": this is not a question about the uploaded documents.
 
-Resolve references semantically, not by requiring literal filename spelling. Consider the entire catalogue and the conversation. For example, an alias may be part of a filename, "the second one" may refer to the second listed file, and a broad comparison may refer to a uniquely identifiable group visible in the catalogue. These are general reference-resolution capabilities, not fixed entity or file-type rules. If "both", "the first two" or another relative group could refer to more than one possible set, mark the scope ambiguous rather than choosing a likely pair.
+Resolve references semantically, not by requiring literal filename spelling. Consider the entire catalogue and the conversation. For example, an alias may be part of a filename, "the second one" may refer to the second listed file, and a broad comparison may refer to a uniquely identifiable group visible in the catalogue. These are general reference-resolution capabilities, not fixed entity or file-type rules. Interpret a group reference such as "both suppliers" by matching the group noun to catalogue entries (including ordinary singular/plural forms); select the exact two matching entries and exclude unrelated files. Do not interpret "both" as the entire catalogue. If zero or more than two entries match the named group, or multiple plausible groups remain, mark the scope ambiguous rather than choosing a likely pair.
 
 Always produce a standalone rewritten_query that preserves all material constraints and distinguishes the selected documents by their catalogue names when applicable. If the reference is ambiguous, leave the query's intent intact and set document_scope to "ambiguous".
 
@@ -196,6 +208,75 @@ def _requested_document_mode(query: str) -> str:
     if re.search(r"\b(summar(?:y|ize|ise)|overview|contents|cover(?:s|ed)?)\b", text, re.IGNORECASE):
         return "SUMMARY"
     return "SEARCH"
+
+
+def _effective_document_mode(query: str, model_mode: str | None = None) -> str:
+    """Keep explicit user intent authoritative over a model tool-call default."""
+    requested = _requested_document_mode(query)
+    if requested in {"SUMMARY", "COMPARE"}:
+        return requested
+    candidate = str(model_mode or "SEARCH").strip().upper()
+    return candidate if candidate in {"SEARCH", "SUMMARY", "COMPARE"} else "SEARCH"
+
+
+def _normalise_catalogue_token(token: str) -> str:
+    """Normalise simple English plurals for filename/catalogue matching."""
+    value = str(token or "").lower()
+    if len(value) > 4 and value.endswith("ies"):
+        return value[:-3] + "y"
+    if len(value) > 3 and value.endswith("s") and not value.endswith(("ss", "us", "is")):
+        return value[:-1]
+    return value
+
+
+def _catalogue_match_ids(query: str, document_catalog: list[dict[str, Any]]) -> list[str]:
+    """Find catalogue entries sharing meaningful query terms, not just file suffixes."""
+    query_terms = {
+        _normalise_catalogue_token(token)
+        for token in re.findall(r"[a-z0-9]+", str(query or "").lower())
+        if len(token) > 2 and _normalise_catalogue_token(token) not in _CATALOGUE_REFERENCE_STOPWORDS
+    }
+    if not query_terms:
+        return []
+    matches = []
+    for item in document_catalog:
+        name_terms = {
+            _normalise_catalogue_token(token)
+            for token in re.findall(r"[a-z0-9]+", str(item.get("name") or "").lower())
+            if len(token) > 2
+        }
+        if query_terms & name_terms:
+            matches.append(str(item.get("document_id") or ""))
+    return [document_id for document_id in matches if document_id]
+
+
+def _resolve_group_document_ids(query: str, document_catalog: list[dict[str, Any]]) -> list[str]:
+    """Resolve 'compare both <group>' only when exactly two catalogue files match it."""
+    if _requested_document_mode(query) != "COMPARE":
+        return []
+    match = re.search(r"\bboth\b(.*)", str(query or ""), re.IGNORECASE)
+    if not match:
+        return []
+    group_term = next(
+        (
+            _normalise_catalogue_token(token)
+            for token in re.findall(r"[a-z0-9]+", match.group(1).lower())
+            if token.lower() not in _GROUP_REFERENCE_FILLER and len(token) > 2
+        ),
+        "",
+    )
+    if not group_term:
+        return []
+    matches = []
+    for item in document_catalog:
+        name_terms = {
+            _normalise_catalogue_token(token)
+            for token in re.findall(r"[a-z0-9]+", str(item.get("name") or "").lower())
+            if len(token) > 2
+        }
+        if group_term in name_terms:
+            matches.append(str(item.get("document_id") or ""))
+    return matches if len(matches) == 2 and all(matches) else []
 
 
 def _needs_document_context_resolution(
@@ -228,17 +309,7 @@ def _needs_document_context_resolution(
     # Natural aliases such as a project name or party name do not need to be
     # a literal filename. A lexical catalogue overlap is enough to ask the
     # model resolver to use the full catalogue and conversation context.
-    query_tokens = {
-        token for token in re.findall(r"[a-z0-9]+", candidate.lower())
-        if token not in _CATALOGUE_STOPWORDS and len(token) > 2
-    }
-    catalogue_tokens = {
-        token
-        for item in document_catalog
-        for token in re.findall(r"[a-z0-9]+", str(item.get("name") or "").lower())
-        if token not in _CATALOGUE_STOPWORDS and len(token) > 2
-    }
-    return bool(query_tokens & catalogue_tokens)
+    return bool(_catalogue_match_ids(candidate, document_catalog))
 
 
 def _has_explicit_document_scope_signal(
@@ -255,17 +326,7 @@ def _has_explicit_document_scope_signal(
     if contains_document_filename(text) or _DOCUMENT_REFERENCE_CUES.search(text):
         return True
 
-    query_tokens = {
-        token for token in re.findall(r"[a-z0-9]+", text.lower())
-        if token not in _CATALOGUE_STOPWORDS and len(token) > 2
-    }
-    catalogue_tokens = {
-        token
-        for item in document_catalog
-        for token in re.findall(r"[a-z0-9]+", str(item.get("name") or "").lower())
-        if token not in _CATALOGUE_STOPWORDS and len(token) > 2
-    }
-    if query_tokens & catalogue_tokens:
+    if _catalogue_match_ids(text, document_catalog):
         return True
 
     if _needs_contextual_rewrite(text, prior_messages):
@@ -285,6 +346,13 @@ def _normalize_document_scope_resolution(
     prior_messages: list[BaseMessage] | None = None,
 ) -> dict[str, Any]:
     """Validate model-selected IDs against the exact current-turn catalogue."""
+    group_ids = _resolve_group_document_ids(original_query, document_catalog)
+    if group_ids:
+        return {
+            "document_scope_resolution": "selected",
+            "selected_document_ids": group_ids,
+        }
+
     catalogue_ids = [str(item["document_id"]) for item in document_catalog]
     catalogue_id_set = set(catalogue_ids)
     scope = str(parsed.get("document_scope") or "not_applicable").strip().lower()
@@ -1072,7 +1140,9 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
             return {"final_answer": text, "source_mode": "auto", "messages": [AIMessage(content=text)]}
 
         if kb_call:
-            requested_mode = str(kb_call.get("args", {}).get("mode", "SEARCH")).strip().upper()
+            requested_mode = _effective_document_mode(
+                fallback_query, kb_call.get("args", {}).get("mode", "SEARCH")
+            )
             if (
                 requested_mode in {"SUMMARY", "COMPARE"}
                 and len(document_ids) > 1
@@ -1105,8 +1175,9 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
             args = kb_call.get("args", {})
             update["contextualized_query"] = args.get("query") or fallback_query
             tool_findings.extend(x.as_dict() for x in validate_tool_query(update["contextualized_query"], source="knowledge base"))
-            mode = str(args.get("mode", "SEARCH")).strip().upper()
-            update["kb_mode"] = mode if mode in ("SEARCH", "SUMMARY", "COMPARE") else "SEARCH"
+            update["kb_mode"] = _effective_document_mode(
+                fallback_query, args.get("mode", "SEARCH")
+            )
             if (
                 state.get("document_scope_resolution") in {"selected", "all"}
                 and state.get("selected_document_ids")

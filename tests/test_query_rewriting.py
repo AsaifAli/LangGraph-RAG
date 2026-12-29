@@ -6,6 +6,9 @@ from langchain_core.messages import AIMessage, HumanMessage
 from agents.custom_langgraph_poc import (
     _needs_contextual_rewrite,
     _needs_document_context_resolution,
+    _normalize_document_scope_resolution,
+    _resolve_group_document_ids,
+    _effective_document_mode,
     _rewrite_followup_query,
     _rewrite_query_context,
 )
@@ -291,3 +294,64 @@ def test_catalogue_alias_triggers_resolution_without_literal_filename():
         {"document_id": "doc-b", "name": "Northwind_Policy.pdf", "position": 2},
     ]
     assert _needs_document_context_resolution("Tell me about Northwind", [], catalogue)
+
+
+
+def test_compare_both_plural_group_selects_exactly_two_matching_catalogue_entries():
+    catalogue = [
+        {"document_id": "alpha", "name": "01_supplier_alpha.txt", "position": 1},
+        {"document_id": "network", "name": "02_network_upgrade_spec.txt", "position": 2},
+        {"document_id": "gamma", "name": "03_supplier_gamma.txt", "position": 3},
+    ]
+
+    assert _resolve_group_document_ids("Compare both the suppliers", catalogue) == [
+        "alpha",
+        "gamma",
+    ]
+
+
+def test_group_resolution_does_not_guess_when_more_than_two_files_match():
+    catalogue = [
+        {"document_id": "alpha", "name": "alpha_supplier.txt", "position": 1},
+        {"document_id": "gamma", "name": "gamma_supplier.txt", "position": 2},
+        {"document_id": "delta", "name": "delta_supplier.txt", "position": 3},
+    ]
+
+    assert _resolve_group_document_ids("Compare both suppliers", catalogue) == []
+
+
+def test_unresolved_model_scope_is_recovered_only_from_a_unique_catalogue_group():
+    catalogue = [
+        {"document_id": "alpha", "name": "01_supplier_alpha.txt", "position": 1},
+        {"document_id": "network", "name": "02_network_upgrade_spec.txt", "position": 2},
+        {"document_id": "gamma", "name": "03_supplier_gamma.txt", "position": 3},
+    ]
+
+    result = _normalize_document_scope_resolution(
+        {"document_scope": "not_applicable", "selected_document_ids": []},
+        catalogue,
+        "Compare both the suppliers",
+    )
+
+    assert result == {
+        "document_scope_resolution": "selected",
+        "selected_document_ids": ["alpha", "gamma"],
+    }
+
+
+def test_plural_catalogue_alias_triggers_document_context_resolution():
+    catalogue = [
+        {"document_id": "alpha", "name": "01_supplier_alpha.txt", "position": 1},
+        {"document_id": "gamma", "name": "03_supplier_gamma.txt", "position": 2},
+    ]
+
+    assert _needs_document_context_resolution("Compare suppliers", [], catalogue)
+
+
+def test_explicit_compare_intent_overrides_a_search_tool_default():
+    assert _effective_document_mode("Compare both the suppliers", "SEARCH") == "COMPARE"
+    assert _effective_document_mode("Compare the two proposals", "search") == "COMPARE"
+
+
+def test_model_selected_mode_is_preserved_when_query_has_no_explicit_summary_or_compare_intent():
+    assert _effective_document_mode("What are the key terms?", "SUMMARY") == "SUMMARY"
