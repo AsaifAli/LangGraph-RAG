@@ -254,11 +254,27 @@ def _safe_outcome(outcome: dict[str, Any]) -> dict[str, Any]:
     safe["chunks"] = chunks[:8]
     if "used_knowledge_base" in safe:
         safe["used_knowledge_base"] = bool(chunks)
-    safe["final_answer"] = _strip_evidence_tags(
-        raw_final_answer,
-        web_sources=raw_web_sources,
-        document_evidence_ids={item["evidence_id"].upper() for item in chunks},
-    )
+
+    # A model answer in document mode is not user-visible unless at least one
+    # current-turn passage is actually cited and survives the evidence filter.
+    # This is a final API boundary: an unsupported answer must not be shown
+    # merely because an upstream audit or model returned a non-empty string.
+    if source_mode == "documents" and not chunks:
+        safe["final_answer"] = (
+            "I couldn't verify this response against any cited passage in the "
+            "uploaded documents. Please retry the document question or upload "
+            "the relevant source again."
+        )
+        safe["abstained"] = True
+        safe["abstention_reason"] = "NO_VERIFIED_DOCUMENT_EVIDENCE"
+        safe["grounding_status"] = "NO_EVIDENCE"
+        safe["used_knowledge_base"] = False
+    else:
+        safe["final_answer"] = _strip_evidence_tags(
+            raw_final_answer,
+            web_sources=raw_web_sources,
+            document_evidence_ids={item["evidence_id"].upper() for item in chunks},
+        )
 
     web_sources = []
     for source in raw_web_sources:

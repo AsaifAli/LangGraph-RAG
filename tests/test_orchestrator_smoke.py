@@ -587,3 +587,45 @@ def test_web_capability_is_reported_as_non_secret_configuration_state(monkeypatc
 
     assert capability == {"provider": "Tavily", "status": "not_configured", "available": False}
     assert "api_key" not in capability
+
+
+
+def test_plural_summary_request_means_all_documents_in_scope():
+    assert core._is_all_documents_summary_request("summarize the documents") is True
+    assert core._is_all_documents_summary_request("give me an overview of these files") is True
+    assert core._is_all_documents_summary_request("summarize supplier Delta") is False
+
+
+def test_natural_supplier_alias_resolves_only_the_matching_document():
+    ids = ["alpha-id", "delta-id", "other-id"]
+    names = {
+        "alpha-id": "01_supplier_alpha.txt",
+        "delta-id": "03_supplier_delta.txt",
+        "other-id": "annual_budget.xlsx",
+    }
+
+    assert core._resolve_named_document_targets("supplier delta", ids, names) == ["delta-id"]
+    assert core._resolve_full_fetch_targets("summarize supplier delta", ids, names) == ["delta-id"]
+
+
+def test_compare_both_suppliers_resolves_only_an_unambiguous_pair():
+    ids = ["alpha-id", "delta-id", "other-id"]
+    names = {
+        "alpha-id": "01_supplier_alpha.txt",
+        "delta-id": "03_supplier_delta.txt",
+        "other-id": "annual_budget.xlsx",
+    }
+    assert core._is_both_supplier_comparison_request("can you compare both the suppliers") is True
+    assert core._resolve_supplier_comparison_targets(ids, names) == ["alpha-id", "delta-id"]
+
+    names["third-id"] = "04_supplier_gamma.txt"
+    assert core._resolve_supplier_comparison_targets(ids + ["third-id"], names) == []
+
+
+
+def test_full_document_target_does_not_fall_back_when_a_single_named_file_is_missing():
+    assert core._resolve_full_fetch_targets(
+        "summarize missing_supplier.pdf",
+        ["only-doc"],
+        {"only-doc": "01_supplier_alpha.txt"},
+    ) == []

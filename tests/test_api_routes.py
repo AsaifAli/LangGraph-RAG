@@ -962,3 +962,132 @@ def test_revoked_gateway_child_session_invalidates_local_evidenceflow_cookie(mon
 
     assert response.status_code == 401
     assert "revoked" in response.json()["detail"]
+
+
+
+def test_safe_outcome_replaces_document_answer_when_no_cited_evidence_survives():
+    outcome = api_main._safe_outcome({
+        "final_answer": "Delta Digital Infrastructure total is EUR 9,850 [EVID: E1].",
+        "source_mode": "documents",
+        "used_knowledge_base": True,
+        "used_web": False,
+        "chunks": [],
+        "web_sources": [],
+    })
+
+    assert outcome["grounding_status"] == "NO_EVIDENCE"
+    assert outcome["abstained"] is True
+    assert outcome["abstention_reason"] == "NO_VERIFIED_DOCUMENT_EVIDENCE"
+    assert outcome["used_knowledge_base"] is False
+    assert "EUR 9,850" not in outcome["final_answer"]
+    assert "couldn't verify" in outcome["final_answer"].lower()
+
+
+def test_delete_chat_removes_only_owned_conversation_documents_and_checkpoint(monkeypatch):
+    test_store = _test_store()
+    monkeypatch.setattr(api_main, "store", test_store)
+    owner_scope = "a" * 64
+    session_id = test_store.create_session(
+        access_token="gateway-token-delete",
+        owner_scope=owner_scope,
+        provider="",
+        model="",
+        expires_in=600,
+    )
+    thread_id = "e" * 32
+    attached_document = {
+        "name": "supplier-private.txt",
+        "document_id": "private-chat-document",
+        "chunk_count": 2,
+        "owner_scope": owner_scope,
+        "scope": "chat",
+        "ingest_status": "ready",
+    }
+    test_store.save_workspace(owner_scope, {
+        "global_documents": [],
+        "chats": [{
+            "thread_id": thread_id,
+            "title": "Supplier review",
+            "messages": [{"role": "user", "content": "Compare suppliers"}],
+            "uploaded_docs": [attached_document],
+        }],
+    })
+
+    deleted_documents = []
+    deleted_threads = []
+
+    async def fake_delete_document(document_id, *, owner_scope):
+        deleted_documents.append((document_id, owner_scope))
+        return 0
+
+    class FakeCheckpointer:
+        async def adelete_thread(self, value):
+            deleted_threads.append(value)
+
+    monkeypatch.setattr(api_main, "delete_document", fake_delete_document)
+    monkeypatch.setattr(api_main, "checkpointer", FakeCheckpointer())
+
+    response = TestClient(api_main.app).delete(
+        f"/api/v1/chats/{thread_id}",
+        cookies={api_main.COOKIE_NAME: session_id},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"deleted": True, "thread_id": thread_id}
+    assert deleted_documents == [("private-chat-document", owner_scope)]
+    assert deleted_threads == [thread_id]
+    assert test_store.get_workspace(owner_scope)["chats"] == []
+
+
+def test_delete_chat_rejects_another_owner_without_touching_documents_or_checkpoint(monkeypatch):
+    test_store = _test_store()
+    monkeypatch.setattr(api_main, "store", test_store)
+    owner_a = "b" * 64
+    owner_b = "c" * 64
+    owner_a_session = test_store.create_session(
+        access_token="gateway-token-owner-a",
+        owner_scope=owner_a,
+        provider="",
+        model="",
+        expires_in=600,
+    )
+    owner_b_session = test_store.create_session(
+        access_token="gateway-token-owner-b",
+        owner_scope=owner_b,
+        provider="",
+        model="",
+        expires_in=600,
+    )
+    thread_id = "f" * 32
+    test_store.save_workspace(owner_a, {
+        "global_documents": [],
+        "chats": [{
+            "thread_id": thread_id,
+            "messages": [],
+            "uploaded_docs": [{
+                "name": "private.txt",
+                "document_id": "owner-a-document",
+                "owner_scope": owner_a,
+                "scope": "chat",
+                "ingest_status": "ready",
+            }],
+        }],
+    })
+
+    async def unexpected_delete_document(*args, **kwargs):
+        raise AssertionError("A foreign owner's document must never be deleted.")
+
+    class FakeCheckpointer:
+        async def adelete_thread(self, value):
+            raise AssertionError("A foreign owner's checkpoint must never be deleted.")
+
+    monkeypatch.setattr(api_main, "delete_document", unexpected_delete_document)
+    monkeypatch.setattr(api_main, "checkpointer", FakeCheckpointer())
+
+    response = TestClient(api_main.app).delete(
+        f"/api/v1/chats/{thread_id}",
+        cookies={api_main.COOKIE_NAME: owner_b_session},
+    )
+
+    assert response.status_code == 404
+    assert len(test_store.get_workspace(owner_a)["chats"]) == 1

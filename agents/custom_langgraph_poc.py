@@ -169,6 +169,95 @@ def _requested_document_mode(query: str) -> str:
     return "SEARCH"
 
 
+_GENERIC_DOCUMENT_NAME_TOKENS = {
+    "supplier", "suppliers", "vendor", "vendors", "quotation", "quotations",
+    "quote", "quotes", "proposal", "proposals", "document", "documents",
+    "doc", "docs", "file", "files", "attachment", "attachments", "uploaded",
+    "upload", "the", "and", "of", "for", "final", "draft", "copy", "version",
+    "revised", "updated", "new", "old", "pdf", "docx", "xlsx", "xls", "txt",
+    "csv", "pptx", "ppt", "md", "json", "xml", "rtf", "odt", "ods",
+}
+
+
+def _document_alias_tokens(document_name: str) -> set[str]:
+    """Return distinctive, filename-derived words suitable for natural references."""
+    stem = re.sub(r"\.[a-z0-9]{1,8}$", "", str(document_name or "").lower())
+    tokens = set(re.findall(r"[a-z0-9]+", stem))
+    return {
+        token for token in tokens
+        if token not in _GENERIC_DOCUMENT_NAME_TOKENS
+        and not token.isdigit()
+        and not re.fullmatch(r"v\d+", token)
+    }
+
+
+def _resolve_named_document_targets(
+    query: str,
+    document_ids: list[str],
+    document_names: dict[str, str],
+) -> list[str]:
+    """Resolve an explicit natural-language document alias without guessing."""
+    normalized_query = re.sub(r"\s+", " ", str(query or "")).strip().lower()
+    if not normalized_query:
+        return []
+    exact = [
+        doc_id for doc_id in document_ids
+        if document_names.get(doc_id)
+        and document_names[doc_id].strip().lower() in normalized_query
+    ]
+    if exact:
+        return exact
+    query_tokens = set(re.findall(r"[a-z0-9]+", normalized_query))
+    return [
+        doc_id for doc_id in document_ids
+        if _document_alias_tokens(document_names.get(doc_id, "")) & query_tokens
+    ]
+
+
+def _is_all_documents_summary_request(query: str) -> bool:
+    """Treat an explicitly plural document-summary request as the full current scope."""
+    text = str(query or "").strip()
+    if not text or contains_document_filename(text):
+        return False
+    asks_for_summary = bool(re.search(
+        r"\b(?:summari[sz](?:e|ing|ation)?|summary|overview|give\s+me\s+an\s+overview)\b",
+        text,
+        re.IGNORECASE,
+    ))
+    plural_scope = bool(re.search(
+        r"\b(?:documents|docs|files|quotations|quotes|suppliers|vendors)\b",
+        text,
+        re.IGNORECASE,
+    ))
+    return asks_for_summary and plural_scope
+
+
+def _is_both_supplier_comparison_request(query: str) -> bool:
+    text = str(query or "")
+    return bool(
+        re.search(r"\b(?:compare|comparison|contrast)\b", text, re.IGNORECASE)
+        and re.search(r"\b(?:both|two|2)\b", text, re.IGNORECASE)
+        and re.search(r"\b(?:suppliers?|vendors?|quotations?|quotes?)\b", text, re.IGNORECASE)
+    )
+
+
+def _resolve_supplier_comparison_targets(
+    document_ids: list[str],
+    document_names: dict[str, str],
+) -> list[str]:
+    """Return both supplier quotation IDs only when the authorised set is unambiguous."""
+    supplier_document_terms = {
+        "supplier", "suppliers", "vendor", "vendors",
+        "quotation", "quotations", "quote", "quotes", "proposal", "proposals",
+    }
+    supplier_ids = [
+        doc_id for doc_id in document_ids
+        if set(re.findall(r"[a-z0-9]+", str(document_names.get(doc_id, "")).lower()))
+        & supplier_document_terms
+    ]
+    return supplier_ids if len(supplier_ids) == 2 else []
+
+
 def _needs_contextual_rewrite(query: str, prior_messages: list[BaseMessage]) -> bool:
     """Only spend an additional model call when a follow-up needs chat context."""
     candidate = str(query or "").strip()
@@ -281,25 +370,17 @@ optional web-search tool when web search is configured.
   that optional capability is actually available.
 
 Decide whether this question needs one, both, or neither:
-- Broad, unscoped request to summarize or get insights from "the
-  documents"/"everything" in general, when MORE THAN ONE document is in
-  scope and neither a specific document name nor a topic is given -> do NOT
-  call any tool; ask which document or topic to focus on instead. Skip this
-  and call search_knowledge_base when: only one document is in scope, OR
-  the user explicitly says "all documents"/"everything you have" (a
-  complete scope — summarize every document, one section each), OR the
-  reference is clearly to a single document already in play — including a
-  vague "summarize this/it" with no name given, when one document below is
-  marked "(most recently added)": treat THAT one as the target. Never guess
-  a DIFFERENT, unnamed document instead — if nothing is marked recent and
-  no name is given, that's the ambiguous case above; ask, don't guess.
-- Broad, comprehensive comparison request ("compare policy A and B", "how
-  do these documents differ") when it's not clear WHICH documents to
-  compare (more than two in scope, none named, no "all of them" said) -> do
-  NOT call any tool; ask which documents to compare instead of guessing. A
-  NARROW comparison naming a specific attribute (e.g. "which policy has the
-  higher deductible") doesn't need this gate — call search_knowledge_base
-  with mode="search".
+- A plural request to "summarize the documents/files/quotations" means
+  summarize EVERY document currently in the authorised scope, one section
+  per document. Do not ask the user to choose when the plural collection is
+  explicit. A singular vague reference ("this document"/"it") still follows
+  the most-recently-added rule; ask only when that singular target is unclear.
+- "Compare both suppliers/vendors" targets the two supplier quotation
+  documents in scope when exactly two are available. If zero or more than
+  two supplier documents are in scope, ask which ones to compare; never
+  silently compare a guessed pair. Other broad comparisons with unclear
+  targets still require clarification. A narrow comparison naming a specific
+  attribute (e.g. "which policy has the higher deductible") uses mode="search".
 - Company document/policy/entity question, OR a vague reference to "the
   document"/"it"/"summarize this" that isn't one of the broad cases above
   -> call search_knowledge_base. Never ask "which document do you mean"
@@ -552,6 +633,7 @@ class GraphState(TypedDict, total=False):
     owner_scope: str
     document_ids: list[str]
     document_names: dict[str, str]  # document_id -> display name, for SUMMARY-mode targeting
+    full_fetch_document_ids: list[str]  # explicit app-resolved whole-document targets for this turn
     top_k: int
     needs_kb: bool
     needs_web: bool
@@ -588,6 +670,7 @@ def _reset_turn_scoped_state() -> dict[str, Any]:
         "needs_web": False,
         "needs_primary_source": False,
         "kb_mode": "SEARCH",
+        "full_fetch_document_ids": [],
         "contextualized_query": "",
         "rewritten_query": "",
         "web_search_query": "",
@@ -645,47 +728,13 @@ def search_web(query: str) -> str:
 # to unrelated documents in the same knowledge scope.
 
 def _resolve_full_fetch_targets(query: str, document_ids: list[str], document_names: dict[str, str]) -> list[str]:
-    """For MODE=SUMMARY or MODE=COMPARE: which document_id(s) to fetch in
-    full. A simple substring match of each known document name against the
-    contextualized query — deliberately not NLP/fuzzy matching, just what
-    the base case needs: SUMMARY names at most one target, COMPARE names two
-    or more, and this matches however many actually appear. Falls back to
-    every document currently in scope when there's only one anyway, or when
-    no name matches AND the query doesn't look like it named a specific
-    file — never silently narrows scope on a genuine "summarize everything"
-    request (that case already produced a query without a specific name, so
-    it correctly falls through to "all"); the COMPARE routing gate already
-    asks for clarification before reaching here if the targets were
-    genuinely ambiguous, so a COMPARE call arriving here is expected to have
-    resolvable names.
-
-    The one exception to "fall back to all": a query that names an actual
-    FILE (e.g. "summarize DON.txt") which doesn't match anything in scope.
-    Found live, not a guess: this used to fall through to "every document"
-    regardless, so a request for a document that plainly doesn't exist got
-    a fabricated-looking answer stitched together from whatever OTHER
-    documents happened to be in scope, instead of a plain "no such document"
-    — `retrieve_kb`'s caller ends up with empty chunks in that case, and
-    `SYNTHESIS_PROMPT`'s own "if nothing relevant was found, say so plainly"
-    rule already produces exactly that honest answer once given nothing to
-    work with, so returning `[]` here is enough; no new error-message
-    plumbing needed. Detected via a plain "looks like a filename"
-    regex (`word.ext`), not real NLP — deliberately narrow, so an actually
-    vague request (no filename-shaped token at all) still falls through to
-    "all" below, unaffected."""
-    if len(document_ids) <= 1:
-        return document_ids
-    query_lower = query.lower()
-    matched = [
-        doc_id
-        for doc_id in document_ids
-        if document_names.get(doc_id) and document_names[doc_id].lower() in query_lower
-    ]
+    """Resolve whole-document retrieval from exact names or distinctive filename aliases."""
+    matched = _resolve_named_document_targets(query, document_ids, document_names)
     if matched:
         return matched
     if contains_document_filename(query):
         return []
-    return document_ids
+    return list(document_ids)
 
 
 def _normalize_evidence_tags(text: str) -> str:
@@ -853,6 +902,45 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
                 "web_search_query": fallback_query,
                 "source_mode": source_mode,
             }
+        if source_mode in {"auto", "documents"} and _is_all_documents_summary_request(fallback_query):
+            return {
+                "needs_kb": True,
+                "needs_web": False,
+                "needs_primary_source": False,
+                "kb_mode": "SUMMARY",
+                "full_fetch_document_ids": list(document_ids),
+                "contextualized_query": fallback_query,
+                "source_mode": "documents",
+            }
+
+        if source_mode in {"auto", "documents"} and _is_both_supplier_comparison_request(fallback_query):
+            supplier_targets = _resolve_supplier_comparison_targets(document_ids, document_names)
+            if supplier_targets:
+                return {
+                    "needs_kb": True,
+                    "needs_web": False,
+                    "needs_primary_source": False,
+                    "kb_mode": "COMPARE",
+                    "full_fetch_document_ids": supplier_targets,
+                    "contextualized_query": fallback_query,
+                    "source_mode": "documents",
+                }
+
+        if source_mode in {"auto", "documents"}:
+            named_targets = _resolve_named_document_targets(
+                fallback_query, document_ids, document_names
+            )
+            if len(named_targets) == 1:
+                return {
+                    "needs_kb": True,
+                    "needs_web": False,
+                    "needs_primary_source": False,
+                    "kb_mode": "SUMMARY",
+                    "full_fetch_document_ids": named_targets,
+                    "contextualized_query": fallback_query,
+                    "source_mode": "documents",
+                }
+
         if source_mode == "documents":
             return {
                 "needs_kb": True,
@@ -948,7 +1036,7 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
             # two-or-more it was asked to compare — same fetch mechanism,
             # same downstream document_summaries rollup, only the target
             # resolution differs (both handled by _resolve_full_fetch_targets).
-            target_ids = _resolve_full_fetch_targets(
+            target_ids = list(state.get("full_fetch_document_ids") or []) or _resolve_full_fetch_targets(
                 state["contextualized_query"], state["document_ids"], state.get("document_names") or {}
             )
             results = await asyncio.gather(
