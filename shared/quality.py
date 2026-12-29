@@ -59,7 +59,7 @@ def numeric_support(answer: str, evidence_texts: Iterable[str | dict]) -> dict:
     """
     items = list(evidence_texts or [])
     if not items or not all(isinstance(item, dict) for item in items):
-        ok, missing = values_supported(answer or "", items)
+        ok, missing = values_supported(_NUMERIC_CITATION.sub("", answer or ""), items)
         return {
             "numeric_claims_supported": ok,
             "unsupported_values": sorted(missing),
@@ -81,7 +81,7 @@ def numeric_support(answer: str, evidence_texts: Iterable[str | dict]) -> dict:
             for evidence_id in citations
             if evidence_id in evidence_by_id
         ]
-        ok, missing = values_supported(sentence, cited_content)
+        ok, missing = values_supported(_NUMERIC_CITATION.sub("", sentence), cited_content)
         if not ok:
             unsupported.update(missing)
     return {
