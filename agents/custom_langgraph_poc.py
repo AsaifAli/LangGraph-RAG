@@ -152,6 +152,11 @@ _CONTEXTUAL_QUERY_CUES = re.compile(
     r"explain further|tell me more|what else|which one)\b",
     re.IGNORECASE,
 )
+_RELATIVE_DOCUMENT_SCOPE_CUES = re.compile(
+    r"\b(?:all|both|either|neither|former|latter|first|second|third|fourth|"
+    r"last|latest|previous|earlier|same|another|other|one)\b",
+    re.IGNORECASE,
+)
 _DOCUMENT_REFERENCE_CUES = re.compile(
     r"\b(?:document|documents|file|files|upload|uploaded|attachment|attachments|"
     r"record|records|report|reports|contract|contracts|agreement|agreements|"
@@ -202,15 +207,38 @@ def _needs_document_context_resolution(
     candidate = str(query or "").strip()
     if not candidate:
         return False
-    if not document_catalog:
-        return _needs_contextual_rewrite(candidate, prior_messages)
-
     contextual = _needs_contextual_rewrite(candidate, prior_messages)
-    # Clear public/current questions are not sent through document-reference
-    # resolution unless they are a contextual follow-up that needs rewriting.
-    if classify_source_intent(candidate) == "web" and not contextual:
+    if not document_catalog:
+        return contextual
+    if contextual:
+        return True
+
+    source_intent = classify_source_intent(candidate)
+    if source_intent == "web":
         return False
-    return True
+    if source_intent in {"documents", "both"}:
+        return True
+    if (
+        contains_document_filename(candidate)
+        or _DOCUMENT_REFERENCE_CUES.search(candidate)
+        or _RELATIVE_DOCUMENT_SCOPE_CUES.search(candidate)
+    ):
+        return True
+
+    # Natural aliases such as a project name or party name do not need to be
+    # a literal filename. A lexical catalogue overlap is enough to ask the
+    # model resolver to use the full catalogue and conversation context.
+    query_tokens = {
+        token for token in re.findall(r"[a-z0-9]+", candidate.lower())
+        if token not in _CATALOGUE_STOPWORDS and len(token) > 2
+    }
+    catalogue_tokens = {
+        token
+        for item in document_catalog
+        for token in re.findall(r"[a-z0-9]+", str(item.get("name") or "").lower())
+        if token not in _CATALOGUE_STOPWORDS and len(token) > 2
+    }
+    return bool(query_tokens & catalogue_tokens)
 
 
 def _has_explicit_document_scope_signal(

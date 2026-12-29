@@ -5,6 +5,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from agents.custom_langgraph_poc import (
     _needs_contextual_rewrite,
+    _needs_document_context_resolution,
     _rewrite_followup_query,
     _rewrite_query_context,
 )
@@ -256,3 +257,37 @@ def test_document_follow_up_cannot_drop_its_existing_evidence_context():
 
     assert result["document_scope_resolution"] == "ambiguous"
     assert result["selected_document_ids"] == []
+
+
+
+def test_standalone_greeting_skips_catalogue_resolution():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+    ]
+    assert not _needs_document_context_resolution("Hello!", [], catalogue)
+
+
+def test_standalone_public_office_question_skips_catalogue_resolution():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+    ]
+    assert not _needs_document_context_resolution(
+        "Who is the prime minister of Nepal?", [], catalogue
+    )
+
+
+def test_relative_group_reference_triggers_resolution_without_a_filename():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "Northwind_Policy.pdf", "position": 2},
+    ]
+    assert _needs_document_context_resolution("Compare both", [], catalogue)
+    assert _needs_document_context_resolution("Summarize the second one", [], catalogue)
+
+
+def test_catalogue_alias_triggers_resolution_without_literal_filename():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "Northwind_Policy.pdf", "position": 2},
+    ]
+    assert _needs_document_context_resolution("Tell me about Northwind", [], catalogue)
