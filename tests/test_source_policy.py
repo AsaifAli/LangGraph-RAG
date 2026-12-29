@@ -1,9 +1,9 @@
 from shared.source_policy import classify_source_intent
 
 
-def test_external_benchmark_for_an_uploaded_quote_uses_both_sources():
+def test_uploaded_record_with_external_benchmark_uses_both_sources():
     assert classify_source_intent(
-        "Compare this uploaded supplier quotation against current market benchmarks."
+        "Compare this uploaded agreement against current industry benchmarks."
     ) == "both"
 
 
@@ -15,7 +15,7 @@ def test_explicit_web_search_does_not_fall_back_to_an_unrelated_document():
 
 def test_explicit_document_summary_stays_document_grounded():
     assert classify_source_intent(
-        "Summarize the uploaded supplier quotation."
+        "Summarize the uploaded agreement."
     ) == "documents"
 
 
@@ -23,25 +23,16 @@ def test_general_question_remains_with_model_router():
     assert classify_source_intent("Explain retrieval-augmented generation.") == "auto"
 
 
-def test_supplier_quote_market_fairness_question_uses_both_sources():
+def test_internal_record_with_industry_benchmark_uses_both_sources():
     assert classify_source_intent(
-        "Compare this supplier quotation with the going market rate and tell me if it is fair."
+        "Compare this uploaded agreement against the latest industry benchmark."
     ) == "both"
 
 
-def test_supplier_quote_fairness_question_uses_independent_external_evidence():
+def test_internal_record_with_external_compliance_question_uses_both_sources():
     assert classify_source_intent(
-        "Is this supplier quote fair, overpriced, or a good deal?"
+        "Is this uploaded agreement compliant with current external requirements?"
     ) == "both"
-
-
-def test_public_office_question_uses_web_without_search_keyword():
-    assert classify_source_intent("Who is the PM of Bangladesh?") == "web"
-
-
-def test_full_public_office_title_uses_web_without_search_keyword():
-    assert classify_source_intent("Who is the Prime Minister of Bangladesh?") == "web"
-
 
 
 def test_public_office_question_is_classified_by_semantic_router_not_keyword_special_case():

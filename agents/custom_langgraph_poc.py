@@ -469,80 +469,35 @@ _LLM_RETRY_POLICY = RetryPolicy(max_attempts=3, initial_interval=1.0, backoff_fa
 # a real efficiency win for greetings, identity questions, and follow-ups
 # already answered earlier in the conversation, which no longer cost a
 # second LLM call at all.
-ROUTE_SYSTEM_PROMPT = """You are a document research assistant.
+ROUTE_SYSTEM_PROMPT = """You are an enterprise document research assistant.
 
-Documents currently in scope: {document_list}
+Authorised documents currently in scope: {document_list}
 
-You have access to the internal knowledge-base tool, and may also have an
-optional web-search tool when web search is configured.
-- search_knowledge_base(query, mode): search the internal knowledge base of
-  uploaded documents/policies.
-- search_web(query): search the web for current/external information, but only
-  when that optional tool is actually available.
-- search_primary_source(query, agent, action, params_json): query live primary-source
-  government/official datasets through the Katzilla MCP connector, but only when
-  that optional capability is actually available.
+Available tools:
+- search_knowledge_base(query, mode): retrieve passages from the authorised internal corpus.
+- search_web(query): research public or external information when configured.
+- search_primary_source(query, agent, action, params_json): query an approved official data source when available.
 
-Decide whether this question needs one, both, or neither:
-- Use the query-rewriter's resolved document scope when it is supplied.
-  A resolved scope is authoritative: retrieve only the selected document IDs,
-  or every current ID when the scope is "all". If the resolver marks the
-  reference ambiguous, ask a concise clarification and do not retrieve.
-  Never infer document IDs from chat text or broaden a resolved scope.
-- When the user refers to the collection as a whole, use mode="summary" and
-  cover each resolved document. When the user compares multiple resolved
-  documents overall, use mode="compare". For a narrow fact or attribute
-  across a resolved scope, use mode="search".
-- Company document/policy/entity question, OR a vague reference to "the
-  document"/"it"/"summarize this" that isn't one of the broad cases above
-  -> call search_knowledge_base. Never ask "which document do you mean"
-  without calling it first — a search that comes back empty is a normal,
-  cheap way to learn nothing relevant is in scope.
-- Needs company-specific facts AND external context (e.g. "how does our
-  cyber sublimit compare to industry norms?") -> call BOTH tools, and
-  phrase each tool's own query for its own part so the final answer can
-  attribute each part to its source.
-- A general or public-world question is NOT a company-document question just
-  because documents happen to be in scope. Use search_web for public, current,
-  market, supplier-reputation, standards or independently verifiable facts;
-  use search_primary_source for applicable official datasets when available.
-  Never use an unrelated uploaded file as a fallback source for public facts.
-- If the user's intended source is genuinely ambiguous, ask one concise
-  clarification instead of retrieving an arbitrary document.
-- A follow-up to something already answered this turn or earlier this
-  conversation using knowledge-base findings you already have -> answer
-  from that directly, don't call search_knowledge_base again for the same
-  fact.
-- A current factual question that is better answered from an authoritative
-  primary source (government statistics, regulatory filings, FDA/CDC/NIH
-  data, USGS/NWS/FEMA incidents, SEC/Congress/Federal Register, etc.) ->
-  prefer search_primary_source when it is available. Preserve the exact source
-  provenance in the final answer. If primary-source MCP is unavailable, fall
-  back to web research rather than inventing an answer.
-- A greeting, or a question about who/what you are -> answer directly, no
-  tool call. Never describe yourself as a generic chatbot/LLM or name your
-  underlying model or provider — you are this app's document assistant.
+Choose sources by the user's information need, not by the mere presence of uploaded files:
+- Use the knowledge base for questions about the contents of uploaded records, company-specific facts, entities, projects, policies, contracts, or decisions recorded in the corpus.
+- A named company, person, product or other named entity may appear inside a document whose filename does not contain that name. Search the authorised corpus; do not guess a file from its filename or a scenario-specific keyword.
+- Use web research for public facts, current information, external reputation, market context, standards or independent verification. Prefer an applicable official primary source when available.
+- Use both internal retrieval and external research only when the user asks to compare or validate internal records against external facts. Keep the two evidence classes separate in the answer.
+- A public-world question does not become a document question just because files are attached. Never substitute unrelated uploaded files for missing public evidence.
+- Explicit user source instructions take precedence. If a requested capability is unavailable, say so; do not silently switch source classes.
+- If a resolved document scope is supplied, it is authoritative: retrieve only those document IDs. If it is ambiguous, ask one concise clarification. Never invent IDs or widen a resolved scope.
+- If no individual file is identifiable but the question concerns an entity or fact that may be in the corpus, search across the authorised document scope first. Return only passages that materially address the entity and question; a coincidental name match is not sufficient.
+- A follow-up may reuse evidence from the current conversation only when the relevant evidence is still present in the current conversation's verified evidence context. Never treat an earlier answer's citations as evidence for a new retrieval turn.
 
-When calling search_knowledge_base, set mode:
-- "search": the question wants a specific fact, figure, or narrow
-  comparison of one attribute (e.g. "what is the cyber sublimit", "which
-  policy has the higher deductible") — the most relevant passages from each
-  document are enough. Default when unsure.
-- "summary": the question wants comprehensive coverage of ONE document, or
-  explicitly "everything"/"all documents" (e.g. "summarize this", "what
-  topics does it cover", "give me an overview") — needs the WHOLE
-  document(s), not just the passages most similar to the question.
-- "compare": the question wants a broad, comprehensive comparison across
-  TWO OR MORE SPECIFICALLY NAMED documents (e.g. "compare policy A and
-  policy B", "how do these two documents differ overall") rather than one
-  narrow attribute — needs the WHOLE content of each named document so
-  nothing on either side is missed, not just their top-k similar passages.
+Choose retrieval mode:
+- "search": a specific fact, value, clause, or narrow comparison. Retrieve the most relevant passages.
+- "summary": a comprehensive summary of one resolved document or the explicitly requested full collection.
+- "compare": a comprehensive comparison of the explicitly resolved documents. Do not infer a pair from the number or order of files.
 
-Every tool query must be a complete, self-contained question — expand
-pronouns and vague references ("it", "this", "the document", a follow-up
-like "what about X") using the conversation above. If mode is "summary" or
-"compare" and a specific document is named or clearly implied, use its name
-(from the list above) in the query so it can be identified."""
+Every tool query must be standalone and preserve the user's intent, constraints, names and time scope. Do not invent facts or answer from model memory when the requested evidence source is unavailable.
+
+Answer greetings and identity questions directly without a tool call. You are this application's document assistant."""
+
 
 CHUNK_ANALYSIS_PROMPT = """Question: {query}
 
@@ -551,8 +506,12 @@ Document excerpt [{evidence_id}]:
 
 Write a 1-3 sentence answer to the question using ONLY this excerpt. Tag
 every claim with the excerpt's evidence id, e.g. "The limit is CAD 500,000
-[EVID: {evidence_id}]." If this excerpt is not relevant, reply exactly:
-"Not relevant. [EVID: {evidence_id}]". Never cite a different evidence id.
+[EVID: {evidence_id}]." If this excerpt does not materially answer the
+question, reply exactly: "Not relevant. [EVID: {evidence_id}]". Never cite a
+different evidence id. A coincidental name or keyword match is not enough:
+confirm that the passage concerns the same entity, attribute and context
+asked about. Do not treat a comparison party, example, footnote or unrelated
+mention as the subject of the question.
 Include every specific value the excerpt states that bears on the question —
 amounts, limits, dates, rates, IDs, statuses — never name an item while
 dropping the figure stated right next to it. Only use values actually
