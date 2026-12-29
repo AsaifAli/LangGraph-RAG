@@ -3,7 +3,11 @@ from types import SimpleNamespace
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from agents.custom_langgraph_poc import _needs_contextual_rewrite, _rewrite_followup_query
+from agents.custom_langgraph_poc import (
+    _needs_contextual_rewrite,
+    _rewrite_followup_query,
+    _rewrite_query_context,
+)
 
 
 class StubRewriteModel:
@@ -79,3 +83,176 @@ def test_why_only_follow_up_is_contextual_but_standalone_why_question_is_not():
 
     assert _needs_contextual_rewrite("Why?", history)
     assert not _needs_contextual_rewrite("Why does the contract have a renewal clause?", history)
+
+
+
+def test_catalogue_aware_rewriter_resolves_an_alias_to_an_authorised_document_id():
+    catalogue = [
+        {"document_id": "doc-contract-a", "name": "Acme_Master_Service_Agreement.pdf", "position": 1},
+        {"document_id": "doc-policy-b", "name": "Northwind_Security_Policy.docx", "position": 2},
+    ]
+    model = StubRewriteModel(
+        '{"rewritten_query":"Summarize the Acme master service agreement.","document_scope":"selected","selected_document_ids":["doc-contract-a"]}'
+    )
+
+    result = asyncio.run(_rewrite_query_context(
+        model,
+        "tell me about Acme",
+        [],
+        catalogue,
+    ))
+
+    assert result["rewritten_query"] == "Summarize the Acme master service agreement."
+    assert result["document_scope_resolution"] == "selected"
+    assert result["selected_document_ids"] == ["doc-contract-a"]
+    assert "authorised_document_catalogue" in model.calls[0][1].content
+    assert "doc-contract-a" in model.calls[0][1].content
+
+
+def test_catalogue_aware_rewriter_uses_model_selected_ids_for_a_multi_document_comparison():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "Northwind_Contract.pdf", "position": 2},
+        {"document_id": "doc-c", "name": "Annual_Budget.xlsx", "position": 3},
+    ]
+    model = StubRewriteModel(
+        '{"rewritten_query":"Compare the Acme contract and Northwind contract overall.","document_scope":"selected","selected_document_ids":["doc-a","doc-b"]}'
+    )
+
+    result = asyncio.run(_rewrite_query_context(model, "compare both", [], catalogue))
+
+    assert result["document_scope_resolution"] == "selected"
+    assert result["selected_document_ids"] == ["doc-a", "doc-b"]
+    assert "Annual_Budget.xlsx" in model.calls[0][1].content
+
+
+def test_collection_summary_resolves_to_every_authorised_document():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "Northwind_Policy.pdf", "position": 2},
+    ]
+    model = StubRewriteModel(
+        '{"rewritten_query":"Summarize all uploaded documents separately.","document_scope":"all","selected_document_ids":[]}'
+    )
+
+    result = asyncio.run(_rewrite_query_context(model, "summarize the documents", [], catalogue))
+
+    assert result["document_scope_resolution"] == "all"
+    assert result["selected_document_ids"] == ["doc-a", "doc-b"]
+
+
+def test_unresolved_reference_fails_closed_instead_of_selecting_an_arbitrary_document():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "Northwind_Policy.pdf", "position": 2},
+    ]
+    model = StubRewriteModel(
+        '{"rewritten_query":"Summarize the Acme annex.","document_scope":"ambiguous","selected_document_ids":[]}'
+    )
+
+    result = asyncio.run(_rewrite_query_context(model, "summarize the second annex", [], catalogue))
+
+    assert result["document_scope_resolution"] == "ambiguous"
+    assert result["selected_document_ids"] == []
+
+
+def test_query_resolver_rejects_ids_outside_the_authorised_catalogue():
+    catalogue = [{"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1}]
+    model = StubRewriteModel(
+        '{"rewritten_query":"Summarize another file.","document_scope":"selected","selected_document_ids":["foreign-doc"]}'
+    )
+
+    result = asyncio.run(_rewrite_query_context(model, "summarize the attached file", [], catalogue))
+
+    assert result["document_scope_resolution"] == "ambiguous"
+    assert result["selected_document_ids"] == []
+
+
+def test_public_question_does_not_trigger_document_catalogue_resolution():
+    catalogue = [{"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1}]
+    model = StubRewriteModel(
+        '{"rewritten_query":"incorrect","document_scope":"selected","selected_document_ids":["doc-a"]}'
+    )
+
+    result = asyncio.run(_rewrite_query_context(
+        model,
+        "Who is the prime minister of Nepal?",
+        [],
+        catalogue,
+    ))
+
+    assert result["rewritten_query"] == "Who is the prime minister of Nepal?"
+    assert result["document_scope_resolution"] == "not_applicable"
+    assert model.calls == []
+
+
+
+def test_document_reference_is_not_discarded_as_not_applicable():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "Northwind_Policy.pdf", "position": 2},
+    ]
+    model = StubRewriteModel(
+        '{"rewritten_query":"Summarize the attached file.","document_scope":"not_applicable","selected_document_ids":[]}'
+    )
+
+    result = asyncio.run(_rewrite_query_context(model, "summarize the attached file", [], catalogue))
+
+    assert result["document_scope_resolution"] == "ambiguous"
+    assert result["selected_document_ids"] == []
+
+
+def test_unparseable_document_rewrite_fails_closed():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "Northwind_Policy.pdf", "position": 2},
+    ]
+    model = StubRewriteModel("I will use the Acme contract.")
+
+    result = asyncio.run(_rewrite_query_context(model, "tell me about Acme", [], catalogue))
+
+    assert result["document_scope_resolution"] == "ambiguous"
+    assert result["selected_document_ids"] == []
+    assert result["rewritten_query"] == "tell me about Acme"
+
+
+
+def test_web_follow_up_is_not_mistaken_for_an_unresolved_document_reference():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+    ]
+    history = [
+        HumanMessage(content="Who is the prime minister of Nepal?"),
+        AIMessage(content="The current prime minister is [WEB: W1]."),
+    ]
+    model = StubRewriteModel(
+        '{"rewritten_query":"Why is the Nepalese government structured this way?","document_scope":"not_applicable","selected_document_ids":[]}'
+    )
+
+    result = asyncio.run(_rewrite_query_context(model, "Why?", history, catalogue))
+
+    assert result["document_scope_resolution"] == "not_applicable"
+    assert result["rewritten_query"] == "Why is the Nepalese government structured this way?"
+
+
+def test_document_follow_up_cannot_drop_its_existing_evidence_context():
+    catalogue = [
+        {"document_id": "doc-a", "name": "Acme_Contract.pdf", "position": 1},
+    ]
+    history = [
+        HumanMessage(content="Summarize the Acme contract."),
+        AIMessage(content="The contract has a 60-day notice period [EVID: E1]."),
+    ]
+    model = StubRewriteModel(
+        '{"rewritten_query":"What is the Acme contract renewal provision?","document_scope":"not_applicable","selected_document_ids":[]}'
+    )
+
+    result = asyncio.run(_rewrite_query_context(
+        model,
+        "What about its renewal?",
+        history,
+        catalogue,
+    ))
+
+    assert result["document_scope_resolution"] == "ambiguous"
+    assert result["selected_document_ids"] == []

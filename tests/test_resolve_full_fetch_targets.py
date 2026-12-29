@@ -1,10 +1,8 @@
-"""Unit tests for agents.custom_langgraph_poc._resolve_full_fetch_targets —
-which document(s) a SUMMARY/COMPARE-mode turn fetches in full. Exists
-specifically because a real bug was found live: asking to summarize a
-named file that doesn't match anything in scope ("summarize DON.txt" with
-only unrelated documents actually uploaded) used to silently fall back to
-fetching EVERY document in scope, producing an answer that summarized
-unrelated documents instead of saying the named file doesn't exist."""
+"""Fallback tests for whole-document retrieval when query rewriting supplied no scope.
+
+The query rewriter is the authority for collection and alias resolution. This
+fallback may fetch a single in-scope document or exact filenames only; it must
+never broaden an unresolved multi-document request to the whole workspace."""
 
 from agents.custom_langgraph_poc import _resolve_full_fetch_targets
 
@@ -37,14 +35,15 @@ def test_two_matching_names_resolve_to_both_for_compare():
     assert set(result) == {"id1", "id2"}
 
 
-def test_vague_summarize_everything_falls_back_to_all():
-    result = _resolve_full_fetch_targets("summarize all my documents", IDS, NAMES)
-    assert set(result) == set(IDS)
+def test_collection_scope_requires_explicit_query_resolution():
+    # Whole-collection intent is resolved before retrieval by the query
+    # resolver, which returns explicit authorised IDs. The fallback refuses
+    # to guess when that resolution was not supplied.
+    assert _resolve_full_fetch_targets("summarize all my documents", IDS, NAMES) == []
 
 
-def test_no_specific_name_falls_back_to_all():
-    result = _resolve_full_fetch_targets("what topics does this cover", IDS, NAMES)
-    assert set(result) == set(IDS)
+def test_vague_multi_document_reference_does_not_fall_back_to_all():
+    assert _resolve_full_fetch_targets("what topics does this cover", IDS, NAMES) == []
 
 
 def test_unmatched_specific_filename_returns_empty_not_everything():
