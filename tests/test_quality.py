@@ -1,4 +1,4 @@
-from shared.quality import evidence_conflict_candidates, should_abstain_from_kb
+from shared.quality import evidence_conflict_candidates, numeric_support, should_abstain_from_kb
 
 
 def test_abstains_when_kb_route_has_no_verified_evidence():
@@ -37,3 +37,53 @@ def test_does_not_flag_identical_duplicate_passages():
         {"evidence_id": "E2", "content": content},
     ]
     assert evidence_conflict_candidates(answer, refs) == []
+
+
+
+def test_numeric_claim_must_be_supported_by_its_own_cited_evidence():
+    answer = "Gamma's total is USD 12,150 [EVID: E1]."
+    evidence = [
+        {"evidence_id": "E1", "content": "Gamma's total is USD 10,000."},
+        {"evidence_id": "E2", "content": "Gamma's total is USD 12,150."},
+    ]
+
+    result = numeric_support(answer, evidence)
+
+    assert result["numeric_claims_supported"] is False
+    assert "12150" in result["unsupported_values"]
+
+
+def test_numeric_claim_is_supported_by_its_cited_evidence():
+    answer = "Gamma's total is USD 12,150 [EVID: E2]."
+    evidence = [
+        {"evidence_id": "E1", "content": "Gamma's total is USD 10,000."},
+        {"evidence_id": "E2", "content": "Gamma's total is USD 12,150."},
+    ]
+
+    result = numeric_support(answer, evidence)
+
+    assert result["numeric_claims_supported"] is True
+    assert result["unsupported_values"] == []
+
+
+def test_numeric_claim_without_a_citation_is_not_treated_as_grounded():
+    result = numeric_support(
+        "Gamma's total is USD 12,150.",
+        [{"evidence_id": "E2", "content": "Gamma's total is USD 12,150."}],
+    )
+
+    assert result["numeric_claims_supported"] is False
+    assert "12150" in result["unsupported_values"]
+
+
+def test_web_numeric_claim_uses_its_web_source_not_unrelated_document_text():
+    result = numeric_support(
+        "The public fee is USD 125 [WEB: W1].",
+        [
+            {"evidence_id": "E1", "content": "The fee is USD 1250."},
+            {"evidence_id": "W1", "content": "The public fee is USD 125."},
+        ],
+    )
+
+    assert result["numeric_claims_supported"] is True
+    assert result["unsupported_values"] == []
