@@ -9,6 +9,8 @@ from agents.custom_langgraph_poc import (
     _normalize_document_scope_resolution,
     _resolve_group_document_ids,
     _effective_document_mode,
+    _is_document_inventory_query,
+    _format_document_inventory_answer,
     _rewrite_followup_query,
     _rewrite_query_context,
 )
@@ -299,12 +301,12 @@ def test_catalogue_alias_triggers_resolution_without_literal_filename():
 
 def test_compare_both_plural_group_selects_exactly_two_matching_catalogue_entries():
     catalogue = [
-        {"document_id": "alpha", "name": "01_supplier_alpha.txt", "position": 1},
+        {"document_id": "alpha", "name": "01_module_alpha.txt", "position": 1},
         {"document_id": "network", "name": "02_network_upgrade_spec.txt", "position": 2},
-        {"document_id": "gamma", "name": "03_supplier_gamma.txt", "position": 3},
+        {"document_id": "gamma", "name": "03_module_gamma.txt", "position": 3},
     ]
 
-    assert _resolve_group_document_ids("Compare both the suppliers", catalogue) == [
+    assert _resolve_group_document_ids("Compare both the modules", catalogue) == [
         "alpha",
         "gamma",
     ]
@@ -312,25 +314,25 @@ def test_compare_both_plural_group_selects_exactly_two_matching_catalogue_entrie
 
 def test_group_resolution_does_not_guess_when_more_than_two_files_match():
     catalogue = [
-        {"document_id": "alpha", "name": "alpha_supplier.txt", "position": 1},
-        {"document_id": "gamma", "name": "gamma_supplier.txt", "position": 2},
-        {"document_id": "delta", "name": "delta_supplier.txt", "position": 3},
+        {"document_id": "alpha", "name": "alpha_module.txt", "position": 1},
+        {"document_id": "gamma", "name": "gamma_module.txt", "position": 2},
+        {"document_id": "delta", "name": "delta_module.txt", "position": 3},
     ]
 
-    assert _resolve_group_document_ids("Compare both suppliers", catalogue) == []
+    assert _resolve_group_document_ids("Compare both modules", catalogue) == []
 
 
 def test_unresolved_model_scope_is_recovered_only_from_a_unique_catalogue_group():
     catalogue = [
-        {"document_id": "alpha", "name": "01_supplier_alpha.txt", "position": 1},
+        {"document_id": "alpha", "name": "01_module_alpha.txt", "position": 1},
         {"document_id": "network", "name": "02_network_upgrade_spec.txt", "position": 2},
-        {"document_id": "gamma", "name": "03_supplier_gamma.txt", "position": 3},
+        {"document_id": "gamma", "name": "03_module_gamma.txt", "position": 3},
     ]
 
     result = _normalize_document_scope_resolution(
         {"document_scope": "not_applicable", "selected_document_ids": []},
         catalogue,
-        "Compare both the suppliers",
+        "Compare both the modules",
     )
 
     assert result == {
@@ -341,17 +343,130 @@ def test_unresolved_model_scope_is_recovered_only_from_a_unique_catalogue_group(
 
 def test_plural_catalogue_alias_triggers_document_context_resolution():
     catalogue = [
-        {"document_id": "alpha", "name": "01_supplier_alpha.txt", "position": 1},
-        {"document_id": "gamma", "name": "03_supplier_gamma.txt", "position": 2},
+        {"document_id": "alpha", "name": "01_module_alpha.txt", "position": 1},
+        {"document_id": "gamma", "name": "03_module_gamma.txt", "position": 2},
     ]
 
-    assert _needs_document_context_resolution("Compare suppliers", [], catalogue)
+    assert _needs_document_context_resolution("Compare modules", [], catalogue)
 
 
 def test_explicit_compare_intent_overrides_a_search_tool_default():
-    assert _effective_document_mode("Compare both the suppliers", "SEARCH") == "COMPARE"
+    assert _effective_document_mode("Compare both the modules", "SEARCH") == "COMPARE"
     assert _effective_document_mode("Compare the two proposals", "search") == "COMPARE"
 
 
 def test_model_selected_mode_is_preserved_when_query_has_no_explicit_summary_or_compare_intent():
     assert _effective_document_mode("What are the key terms?", "SUMMARY") == "SUMMARY"
+
+
+def test_document_inventory_question_uses_catalogue_without_calling_resolver():
+    catalogue = [
+        {"document_id": "doc-a", "name": "annual_report.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "implementation_plan.xlsx", "position": 2},
+    ]
+    model = StubRewriteModel(
+        '{"rewritten_query":"incorrect","document_scope":"ambiguous","selected_document_ids":[]}'
+    )
+
+    result = asyncio.run(
+        _rewrite_query_context(
+            model,
+            "Which documents do you have in your context?",
+            [],
+            catalogue,
+        )
+    )
+
+    assert result["document_inventory_requested"] is True
+    assert result["document_scope_resolution"] == "not_applicable"
+    assert result["selected_document_ids"] == []
+    assert model.calls == []
+
+
+def test_document_inventory_query_is_not_confused_with_a_content_question():
+    assert _is_document_inventory_query("List the files in my workspace.")
+    assert _is_document_inventory_query("What documents are available?")
+    assert _is_document_inventory_query("How many attachments do you have?")
+    assert not _is_document_inventory_query(
+        "Which document contains the payment schedule?"
+    )
+
+
+def test_document_inventory_answer_uses_only_the_authorised_catalogue():
+    answer = _format_document_inventory_answer(
+        ["doc-a", "doc-b", "doc-c"],
+        {
+            "doc-a": "annual_report.pdf",
+            "doc-b": "implementation_plan.xlsx",
+            "doc-c": "security_policy.docx",
+        },
+    )
+
+    assert "3 documents" in answer
+    assert "annual_report.pdf" in answer
+    assert "implementation_plan.xlsx" in answer
+    assert "security_policy.docx" in answer
+    assert "doc-a" not in answer
+
+
+def test_document_inventory_answer_handles_an_empty_catalogue():
+    answer = _format_document_inventory_answer([], {})
+
+    assert "no documents" in answer.lower()
+
+
+def test_generic_collection_comparison_selects_the_current_document_collection():
+    catalogue = [
+        {"document_id": "doc-a", "name": "annual_report.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "implementation_plan.xlsx", "position": 2},
+        {"document_id": "doc-c", "name": "security_policy.docx", "position": 3},
+    ]
+
+    result = _normalize_document_scope_resolution(
+        {"document_scope": "ambiguous", "selected_document_ids": []},
+        catalogue,
+        "Compare the documents and identify the strongest option.",
+    )
+
+    assert result == {
+        "document_scope_resolution": "all",
+        "selected_document_ids": ["doc-a", "doc-b", "doc-c"],
+    }
+
+
+def test_both_documents_only_resolves_to_collection_when_exactly_two_exist():
+    catalogue = [
+        {"document_id": "doc-a", "name": "annual_report.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "implementation_plan.xlsx", "position": 2},
+        {"document_id": "doc-c", "name": "security_policy.docx", "position": 3},
+    ]
+
+    result = _normalize_document_scope_resolution(
+        {"document_scope": "not_applicable", "selected_document_ids": []},
+        catalogue,
+        "Compare both documents.",
+    )
+
+    assert result == {
+        "document_scope_resolution": "ambiguous",
+        "selected_document_ids": [],
+    }
+
+
+def test_both_documents_resolves_to_collection_when_exactly_two_exist():
+    catalogue = [
+        {"document_id": "doc-a", "name": "annual_report.pdf", "position": 1},
+        {"document_id": "doc-b", "name": "implementation_plan.xlsx", "position": 2},
+    ]
+
+    result = _normalize_document_scope_resolution(
+        {"document_scope": "not_applicable", "selected_document_ids": []},
+        catalogue,
+        "Compare both documents.",
+    )
+
+    assert result == {
+        "document_scope_resolution": "all",
+        "selected_document_ids": ["doc-a", "doc-b"],
+    }
+

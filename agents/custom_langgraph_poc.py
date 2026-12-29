@@ -163,6 +163,30 @@ _DOCUMENT_REFERENCE_CUES = re.compile(
     r"policy|policies|quote|quotes|quotation|quotations|proposal|proposals)\b",
     re.IGNORECASE,
 )
+_DOCUMENT_INVENTORY_QUERY = re.compile(
+    r"\b(?:which|what)\s+(?:(?:uploaded|attached|available|indexed)\s+)*"
+    r"(?:documents?|files?|uploads?|attachments?|records?|reports?)\s+"
+    r"(?:do\s+you\s+(?:have|see|access)|are\s+(?:available|uploaded|attached|indexed)|"
+    r"are\s+in\s+(?:my|the|this|your)\s+(?:context|scope|workspace|collection)|"
+    r"have\s+you\s+(?:uploaded|attached|indexed))\b|"
+    r"\b(?:list|show|name|identify)\s+(?:(?:all|my|our|the|available|uploaded|attached|provided)\s+)*"
+    r"(?:documents?|files?|uploads?|attachments?|records?|reports?)\b|"
+    r"\bhow\s+many\s+(?:documents?|files?|uploads?|attachments?|records?|reports?)\b|"
+    r"\b(?:documents?|files?|uploads?|attachments?|records?|reports?)\s+in\s+"
+    r"(?:my|the|this|your)\s+(?:context|scope|workspace|collection)\b",
+    re.IGNORECASE,
+)
+_COLLECTION_DOCUMENT_REFERENCE = re.compile(
+    r"\b(?:(?:all|the|these|those|my|our|uploaded|attached|provided)\s+)*"
+    r"(?:documents|files|attachments|records|reports)\b",
+    re.IGNORECASE,
+)
+_BOTH_DOCUMENT_COLLECTION_REFERENCE = re.compile(
+    r"\bboth\s+(?:the\s+)?(?:documents|files|attachments|records|reports)\b",
+    re.IGNORECASE,
+)
+
+
 _CATALOGUE_STOPWORDS = {
     "the", "and", "for", "with", "from", "into", "this", "that", "these", "those",
     "final", "draft", "copy", "version", "revised", "updated", "new", "old",
@@ -227,6 +251,46 @@ def _normalise_catalogue_token(token: str) -> str:
     if len(value) > 3 and value.endswith("s") and not value.endswith(("ss", "us", "is")):
         return value[:-1]
     return value
+
+
+def _is_document_inventory_query(query: str) -> bool:
+    """Recognise requests for catalogue metadata, not document contents."""
+    normalized = re.sub(r"\s+", " ", str(query or "")).strip()
+    return bool(_DOCUMENT_INVENTORY_QUERY.search(normalized))
+
+
+def _format_document_inventory_answer(
+    document_ids: list[str],
+    document_names: dict[str, str],
+) -> str:
+    """Describe only names in the caller's already-authorised document scope."""
+    names = []
+    seen = set()
+    for document_id in document_ids:
+        name = re.sub(r"[\r\n\t]+", " ", str(document_names.get(document_id) or "")).strip()
+        if not name or name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        names.append(name.replace("<", "‹").replace(">", "›").replace(chr(96), "'"))
+
+    if not names:
+        return "There are no documents currently available in this conversation's authorised document scope."
+
+    count = len(names)
+    noun = "document" if count == 1 else "documents"
+    items = "\n".join(f"{index}. {name}" for index, name in enumerate(names, 1))
+    return (
+        f"I currently have access to {count} {noun} in this conversation's authorised scope:\n"
+        f"{items}"
+    )
+
+
+def _requests_complete_document_collection(query: str) -> bool:
+    """Resolve broad collection language for whole-collection operations."""
+    return (
+        _requested_document_mode(query) in {"SUMMARY", "COMPARE"}
+        and bool(_COLLECTION_DOCUMENT_REFERENCE.search(str(query or "")))
+    )
 
 
 def _catalogue_match_ids(query: str, document_catalog: list[dict[str, Any]]) -> list[str]:
@@ -346,6 +410,7 @@ def _normalize_document_scope_resolution(
     prior_messages: list[BaseMessage] | None = None,
 ) -> dict[str, Any]:
     """Validate model-selected IDs against the exact current-turn catalogue."""
+    catalogue_ids = [str(item["document_id"]) for item in document_catalog]
     group_ids = _resolve_group_document_ids(original_query, document_catalog)
     if group_ids:
         return {
@@ -353,7 +418,18 @@ def _normalize_document_scope_resolution(
             "selected_document_ids": group_ids,
         }
 
-    catalogue_ids = [str(item["document_id"]) for item in document_catalog]
+    if _BOTH_DOCUMENT_COLLECTION_REFERENCE.search(original_query) and len(catalogue_ids) != 2:
+        return {
+            "document_scope_resolution": "ambiguous",
+            "selected_document_ids": [],
+        }
+
+    if _requests_complete_document_collection(original_query):
+        return {
+            "document_scope_resolution": "all",
+            "selected_document_ids": catalogue_ids,
+        }
+
     catalogue_id_set = set(catalogue_ids)
     scope = str(parsed.get("document_scope") or "not_applicable").strip().lower()
     raw_ids = parsed.get("selected_document_ids")
@@ -418,12 +494,21 @@ async def _rewrite_query_context(
         for index, item in enumerate(document_catalog or [])
         if item.get("document_id") and item.get("name")
     ]
+    if _is_document_inventory_query(original):
+        return {
+            "rewritten_query": original,
+            "document_scope_resolution": "not_applicable",
+            "selected_document_ids": [],
+            "document_inventory_requested": True,
+        }
+
     should_resolve = _needs_document_context_resolution(original, prior_messages, catalogue)
     if not should_resolve:
         return {
             "rewritten_query": original,
             "document_scope_resolution": "not_applicable",
             "selected_document_ids": [],
+            "document_inventory_requested": False,
         }
 
     context = []
@@ -467,7 +552,11 @@ async def _rewrite_query_context(
         resolution = _normalize_document_scope_resolution(
             parsed, catalogue, original, prior_messages
         )
-        return {"rewritten_query": rewritten, **resolution}
+        return {
+            "rewritten_query": rewritten,
+            **resolution,
+            "document_inventory_requested": False,
+        }
     except Exception:
         # If a document reference was in scope but could not be resolved,
         # do not let the router silently widen the search across every file.
@@ -479,6 +568,7 @@ async def _rewrite_query_context(
                 else "not_applicable"
             ),
             "selected_document_ids": [],
+            "document_inventory_requested": False,
         }
 
 
@@ -774,6 +864,7 @@ class GraphState(TypedDict, total=False):
     document_names: dict[str, str]  # document_id -> display name
     document_scope_resolution: str  # not_applicable/selected/all/ambiguous for this turn
     selected_document_ids: list[str]  # authorised document IDs selected by query rewriting
+    document_inventory_requested: bool  # current-turn request for authorised catalogue metadata
     full_fetch_document_ids: list[str]  # explicit app-resolved whole-document targets for this turn
     full_fetch_scope_resolved: bool  # True even when explicit resolution produces an empty target set
     top_k: int
@@ -784,7 +875,7 @@ class GraphState(TypedDict, total=False):
     contextualized_query: str  # search_knowledge_base's own tool-call query
     rewritten_query: str  # conversation-aware standalone form of the latest follow-up
     web_search_query: str  # search_web's own tool-call query (may differ from the KB one)
-    source_mode: str  # deterministic source selection: auto/documents/web/both/primary_source
+    source_mode: str  # deterministic source selection: auto/documents/web/both/primary_source/catalogue
     web_search_status: str  # succeeded/failed/not_configured/sdk_unavailable
     web_search_error_code: str
     web_sources: list[dict]
@@ -814,6 +905,7 @@ def _reset_turn_scoped_state() -> dict[str, Any]:
         "kb_mode": "SEARCH",
         "document_scope_resolution": "not_applicable",
         "selected_document_ids": [],
+        "document_inventory_requested": False,
         "full_fetch_document_ids": [],
         "full_fetch_scope_resolved": False,
         "contextualized_query": "",
@@ -987,6 +1079,7 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
         reset["rewritten_query"] = resolved["rewritten_query"]
         reset["document_scope_resolution"] = resolved["document_scope_resolution"]
         reset["selected_document_ids"] = resolved["selected_document_ids"]
+        reset["document_inventory_requested"] = resolved.get("document_inventory_requested") is True
         return reset
 
     async def route(state: GraphState) -> dict:
@@ -1027,6 +1120,20 @@ def _build_graph(*, model, web_search_tool, primary_source_mcp):
         query_guard = validate_query(original_query)
         if query_guard:
             return {"final_answer": query_guard.message, "guardrail_findings": [query_guard.as_dict()], "messages": [AIMessage(content=query_guard.message)]}
+
+        if state.get("document_inventory_requested") is True:
+            inventory_answer = _format_document_inventory_answer(
+                list(document_ids),
+                document_names,
+            )
+            return {
+                "final_answer": inventory_answer,
+                "source_mode": "catalogue",
+                "needs_kb": False,
+                "needs_web": False,
+                "needs_primary_source": False,
+                "messages": [AIMessage(content=inventory_answer)],
+            }
 
         fallback_query = state.get("rewritten_query") or original_query
         if fallback_query and fallback_query != original_query:
@@ -1816,6 +1923,22 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
             }
         )
 
+    trust_status = build_trust_status(
+        grounding_status=verified.grounding_status if verified else None,
+        numeric_supported=numeric_ok,
+        conflicts=quality.get("evidence_conflicts") or [],
+        findings=guardrail_findings,
+        proposed_count=len(evidence_refs),
+        verified_count=len(verified_refs),
+    )
+    if source_mode == "catalogue":
+        # Catalogue listings report authorised metadata, not document-content
+        # claims; a missing content citation is therefore not an evidence failure.
+        trust_status["label"] = "NOT_APPLICABLE"
+        quality["quality_label"] = "NOT_APPLICABLE"
+        quality["citation_coverage"] = None
+        quality["citation_verification"] = None
+
     return {
         "final_answer": final_message,
         "chunks": visible_chunks,
@@ -1833,7 +1956,11 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
         "primary_source": state_values.get("primary_source_meta", {}),
         "web_evidence": state_values.get("web_summary", "") if web_used else "",
         "primary_source_evidence": state_values.get("primary_source_summary", ""),
-        "grounding_status": verified.grounding_status if verified else None,
+        "grounding_status": (
+            "NOT_APPLICABLE"
+            if source_mode == "catalogue"
+            else verified.grounding_status if verified else None
+        ),
         "abstained": abstain,
         "abstention_reason": (
             "UNSUPPORTED_NUMERIC_CLAIM"
@@ -1843,14 +1970,7 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
         "reasons": verified.reasons if verified else {},
         "verified_count": len(verified.references) if verified else 0,
         "guardrail_findings": guardrail_findings,
-        "trust": build_trust_status(
-            grounding_status=verified.grounding_status if verified else None,
-            numeric_supported=numeric_ok,
-            conflicts=quality.get("evidence_conflicts") or [],
-            findings=guardrail_findings,
-            proposed_count=len(evidence_refs),
-            verified_count=len(verified_refs),
-        ),
+        "trust": trust_status,
         "proposed_count": len(evidence_refs),
         "quality": quality,
         "token_usage": token_usage,
