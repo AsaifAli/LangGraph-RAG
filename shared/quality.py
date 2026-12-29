@@ -45,12 +45,48 @@ def citation_quality(*, proposed_count: int, verified_count: int, grounding_stat
     }
 
 
-def numeric_support(answer: str, evidence_texts: Iterable[str]) -> dict:
-    """Check material numbers/dates in an answer against cited evidence."""
-    ok, missing = values_supported(answer or "", list(evidence_texts or []))
+_NUMERIC_CITATION = re.compile(
+    r"\[(?:EVID:\s*(E[1-9][0-9]{0,2})|WEB:\s*(W[1-9][0-9]{0,2}))\]",
+    re.IGNORECASE,
+)
+
+
+def numeric_support(answer: str, evidence_texts: Iterable[str | dict]) -> dict:
+    """Check each numeric sentence only against the sources cited on that sentence.
+
+    Dict evidence items must include evidence_id and content. The legacy string
+    form remains supported for callers that have no citation map.
+    """
+    items = list(evidence_texts or [])
+    if not items or not all(isinstance(item, dict) for item in items):
+        ok, missing = values_supported(answer or "", items)
+        return {
+            "numeric_claims_supported": ok,
+            "unsupported_values": sorted(missing),
+        }
+
+    evidence_by_id = {
+        str(item.get("evidence_id") or "").strip().upper(): str(item.get("content") or "")
+        for item in items
+        if item.get("evidence_id")
+    }
+    unsupported: set[str] = set()
+    for sentence in re.split(r"(?<=[.!?])\s+", str(answer or "")):
+        citations = {
+            (match.group(1) or match.group(2) or "").upper()
+            for match in _NUMERIC_CITATION.finditer(sentence)
+        }
+        cited_content = [
+            evidence_by_id[evidence_id]
+            for evidence_id in citations
+            if evidence_id in evidence_by_id
+        ]
+        ok, missing = values_supported(sentence, cited_content)
+        if not ok:
+            unsupported.update(missing)
     return {
-        "numeric_claims_supported": ok,
-        "unsupported_values": sorted(missing),
+        "numeric_claims_supported": not unsupported,
+        "unsupported_values": sorted(unsupported),
     }
 
 

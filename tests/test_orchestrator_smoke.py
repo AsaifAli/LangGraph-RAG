@@ -605,3 +605,33 @@ def test_web_capability_is_reported_as_non_secret_configuration_state(monkeypatc
 
 
 
+
+
+
+def test_finalize_abstains_when_a_numeric_claim_is_not_in_its_cited_chunk():
+    chunk = {
+        "evidence_id": "E1",
+        "document_id": "doc-1",
+        "content": "Gamma's total is USD 10,000.",
+        "score": 0.5,
+        "meta_data": {"source_name": "gamma-quote.pdf"},
+    }
+    state = {
+        "final_answer": "Gamma's total is USD 12,150 [EVID: E1].",
+        "chunks": [chunk],
+        "source_mode": "documents",
+        "needs_kb": True,
+        "web_search_status": "not_attempted",
+    }
+
+    outcome = core._finalize_outcome(
+        state,
+        SimpleNamespace(usage_metadata={}),
+        None,
+    )
+
+    assert outcome["abstained"] is True
+    assert outcome["abstention_reason"] == "UNSUPPORTED_NUMERIC_CLAIM"
+    assert outcome["quality"]["numeric_support"]["numeric_claims_supported"] is False
+    assert outcome["chunks"] == []
+    assert "couldn't verify every numeric claim" in outcome["final_answer"]

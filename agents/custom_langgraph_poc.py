@@ -1653,14 +1653,32 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
     ]
     verified = verifier_finalize(evidence_refs, [], registry, mode="verified") if chunks else None
     verified_refs = verified.references if verified else []
+    source_mode = state_values.get("source_mode") or "auto"
+    web_search_status = state_values.get("web_search_status") or "not_attempted"
+    web_sources = (
+        list(state_values.get("web_sources") or [])
+        if source_mode in {"web", "both"} and web_search_status == "succeeded"
+        else []
+    )
+    numeric_evidence = list(verified_refs)
+    numeric_evidence.extend(
+        {
+            "evidence_id": str(source.get("evidence_id") or ""),
+            "content": str(source.get("content") or ""),
+        }
+        for source in web_sources
+        if isinstance(source, dict) and source.get("evidence_id")
+    )
     quality = citation_quality(
         proposed_count=len(evidence_refs),
         verified_count=len(verified_refs),
         grounding_status=verified.grounding_status if verified else None,
     )
-    quality["numeric_support"] = numeric_support(
-        final_message, [r.get("content", "") for r in verified_refs]
-    ) if verified_refs else {"numeric_claims_supported": None, "unsupported_values": []}
+    quality["numeric_support"] = (
+        numeric_support(final_message, numeric_evidence)
+        if numeric_evidence
+        else {"numeric_claims_supported": None, "unsupported_values": []}
+    )
     quality["evidence_conflicts"] = evidence_conflict_candidates(final_message, verified_refs)
     guardrail_findings = list(state_values.get("guardrail_findings") or [])
     leakage = detect_secret_leakage(final_message)
@@ -1671,13 +1689,6 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
         final_message = "I can't safely return that result because the generated response appears to contain credential-like content. The answer was blocked."
         quality["quality_label"] = "BLOCKED"
 
-    source_mode = state_values.get("source_mode") or "auto"
-    web_search_status = state_values.get("web_search_status") or "not_attempted"
-    web_sources = (
-        list(state_values.get("web_sources") or [])
-        if source_mode in {"web", "both"} and web_search_status == "succeeded"
-        else []
-    )
     web_used = bool(web_sources)
     visible_chunks = filter_verified_document_chunks(
         chunks,
@@ -1691,13 +1702,23 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
         verified_count=len(verified_refs),
         web_used=web_used,
     )
-    if abstain and not blocked_for_security:
-        final_message = (
-            "I couldn't find sufficient verified evidence in the available "
-            "knowledge base to answer this reliably. I won't invent an answer "
-            "from unsupported information."
-        )
+    numeric_unsupported = numeric_ok is False
+    if numeric_unsupported:
+        visible_chunks = []
+    if (abstain or numeric_unsupported) and not blocked_for_security:
+        if numeric_unsupported:
+            final_message = (
+                "I couldn't verify every numeric claim against the source cited "
+                "for that claim. I won't present the answer as grounded."
+            )
+        else:
+            final_message = (
+                "I couldn't find sufficient verified evidence in the available "
+                "knowledge base to answer this reliably. I won't invent an answer "
+                "from unsupported information."
+            )
         quality["quality_label"] = "ABSTAINED"
+    abstain = abstain or numeric_unsupported
 
     delegations = [
         {
@@ -1743,7 +1764,11 @@ def _finalize_outcome(state_values: dict, token_tracker, web_search_tool) -> dic
         "primary_source_evidence": state_values.get("primary_source_summary", ""),
         "grounding_status": verified.grounding_status if verified else None,
         "abstained": abstain,
-        "abstention_reason": "NO_VERIFIED_KB_EVIDENCE" if abstain else None,
+        "abstention_reason": (
+            "UNSUPPORTED_NUMERIC_CLAIM"
+            if numeric_unsupported
+            else "NO_VERIFIED_KB_EVIDENCE" if abstain else None
+        ),
         "reasons": verified.reasons if verified else {},
         "verified_count": len(verified.references) if verified else 0,
         "guardrail_findings": guardrail_findings,
